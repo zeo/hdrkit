@@ -166,20 +166,81 @@ fn pq_places_srgb_white_at_the_given_nits() {
     assert!(luma.abs_diff(pq_code(203.0)) <= 1, "luma {luma}");
 }
 
+// Compare just the live bytes, not any padding in the mapped rows.
+fn check_pixels(gpu: &(ID3D11Device, ID3D11DeviceContext), texture: &ID3D11Texture2D, row: usize, expected: &[u8]) {
+    let (actual, pitch) = read(gpu, texture);
+    assert_eq!(actual.len() / pitch * row, expected.len());
+    for (a, b) in actual.chunks_exact(pitch).zip(expected.chunks_exact(row)) {
+        assert_eq!(&a[..row], b);
+    }
+}
+
 #[test]
 fn every_filter_is_identity_at_one_to_one() {
     let gpu = warp();
-    let gradient: Vec<u8> = (0..=255u8).flat_map(|i| [i, 255 - i, i / 2, 255]).collect();
-    let source = upload(&gpu.0, (16, 16), DXGI_FORMAT_B8G8R8A8_UNORM, &gradient);
-    let (original, pitch) = read(&gpu, &source);
-    for filter in [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos] {
-        let mut scaler = Scaler::new(&gpu.0, filter, (16, 16), DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
-        let full = RECT { left: 0, top: 0, right: 16, bottom: 16 };
-        let (copy, _) = read(&gpu, &scaler.apply(&source, (16, 16), full).unwrap());
-        let rows = |b: &[u8]| (0..16).flat_map(|y| b[y * pitch..y * pitch + 64].to_vec()).collect::<Vec<_>>();
-        let off = rows(&original).iter().zip(rows(&copy)).map(|(a, b)| a.abs_diff(b)).max();
-        assert!(off <= Some(1), "{filter:?} moved a value by {off:?}");
+    let gradient: Vec<u8> = (0..=255u8).flat_map(|i| [i, 255 - i, i / 2, i ^ 0x55]).collect();
+    // Include negative scRGB, highlights > 1, and fractional alpha.
+    let hdr: Vec<u8> = (0..256)
+        .flat_map(|i| [half(0.5) | 0x8000, if i % 2 == 0 { half(3.0) } else { 0 }, half(0.125), half(0.75)])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let full = RECT { left: 0, top: 0, right: 16, bottom: 16 };
+    for (format, pixels) in [
+        (DXGI_FORMAT_B8G8R8A8_UNORM, &gradient),
+        (DXGI_FORMAT_R8G8B8A8_UNORM, &gradient),
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, &hdr),
+    ] {
+        let source = upload(&gpu.0, (16, 16), format, pixels);
+        for filter in [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos] {
+            let mut scaler = Scaler::new(&gpu.0, filter, (16, 16), format).unwrap();
+            let copy = scaler.apply(&source, (16, 16), full).unwrap();
+            assert_ne!(copy, source);
+            check_pixels(&gpu, &copy, pixels.len() / 16, pixels);
+        }
     }
+}
+
+#[test]
+fn identity_reuses_the_output_without_overwriting_inputs_or_skipping_letterbox() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let mut scaler = Scaler::new(&gpu.0, Filter::Area, (4, 4), format).unwrap();
+    let src = upload(&gpu.0, (4, 4), format, &[90; 64]);
+    let other = upload(&gpu.0, (4, 4), format, &[240; 64]);
+    let full = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+    let output = scaler.apply(&src, (4, 4), full).unwrap();
+    let center = RECT { left: 1, top: 1, right: 3, bottom: 3 };
+    assert_eq!(output, scaler.apply(&other, (2, 2), center).unwrap());
+    let mut expected = [0, 0, 0, 255].repeat(16);
+    for row in [1, 2] {
+        expected[row * 16 + 4..row * 16 + 12].fill(240);
+    }
+    check_pixels(&gpu, &output, 16, &expected);
+    assert_eq!(output, scaler.apply(&other, (4, 4), full).unwrap());
+    check_pixels(&gpu, &output, 16, &[240; 64]);
+    check_pixels(&gpu, &src, 16, &[90; 64]);
+}
+
+#[test]
+fn one_to_one_rejects_a_source_from_another_device() {
+    let (device, _) = warp();
+    let (other, _) = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let src = upload(&other, (2, 2), format, &[90; 16]);
+    let mut scaler = Scaler::new(&device, Filter::Area, (2, 2), format).unwrap();
+    let full = RECT { left: 0, top: 0, right: 2, bottom: 2 };
+    assert!(scaler.apply(&src, (2, 2), full).is_err());
+}
+
+#[test]
+fn one_to_one_still_converts_hdr_to_unorm() {
+    let gpu = warp();
+    let pixel = [half(3.0), half(0.5), half(0.25), half(0.75)].map(u16::to_le_bytes).concat();
+    let src = upload(&gpu.0, (2, 2), DXGI_FORMAT_R16G16B16A16_FLOAT, &pixel.repeat(4));
+    let mut scaler = Scaler::new(&gpu.0, Filter::Area, (2, 2), DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+    let full = RECT { left: 0, top: 0, right: 2, bottom: 2 };
+    let output = scaler.apply(&src, (2, 2), full).unwrap();
+    check_pixels(&gpu, &output, 8, &[64, 128, 255, 191].repeat(4));
 }
 
 #[test]

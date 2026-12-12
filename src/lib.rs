@@ -315,8 +315,26 @@ impl Scaler {
     /// Scales the `content` region of `source` into `dest` of the output and returns the output,
     /// which the next call draws over.
     pub fn apply(&mut self, source: &ID3D11Texture2D, content: (u32, u32), dest: RECT) -> Result<ID3D11Texture2D> {
-        let size = size(source);
+        let desc = description(source);
+        let size = (desc.Width, desc.Height);
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
+        // A full-size capture is already filtered. Keep the scaler-owned output (not a borrowed
+        // capture surface) but skip both draws, the clear and the FP16 intermediate.
+        let output = &self.output.0;
+        if content == size
+            && dest == (RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 })
+            && source != output
+            && can_copy(&desc, &description(output))
+            && unsafe { source.GetDevice()? } == self.program.device
+        {
+            unsafe {
+                let lock: ID3D11Multithread = self.program.context.cast()?;
+                lock.Enter();
+                self.program.context.CopyResource(output, source);
+                lock.Leave();
+            }
+            return Ok(output.clone());
+        }
         let extent = ((dest.right - dest.left).max(1) as u32, (dest.bottom - dest.top).max(1) as u32);
         let between = (extent.0, content.1);
         if self.middle.as_ref().is_none_or(|m| m.2 != between) {
@@ -547,9 +565,27 @@ impl Pq {
     }
 }
 
-fn size(texture: &ID3D11Texture2D) -> (u32, u32) {
+// Only the capture formats whose 1:1 shader path is an identity. Leave conversions,
+// array views, mip chains and input validation to the existing draw path.
+fn can_copy(src: &D3D11_TEXTURE2D_DESC, dst: &D3D11_TEXTURE2D_DESC) -> bool {
+    matches!(src.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT)
+        && src.Format == dst.Format
+        && src.Width == dst.Width
+        && src.Height == dst.Height
+        && src.ArraySize == dst.ArraySize
+        && src.MipLevels == dst.MipLevels
+        && src.SampleDesc == dst.SampleDesc
+        && src.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0
+}
+
+fn description(texture: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
+    desc
+}
+
+fn size(texture: &ID3D11Texture2D) -> (u32, u32) {
+    let desc = description(texture);
     (desc.Width, desc.Height)
 }
 
