@@ -244,6 +244,29 @@ fn one_to_one_still_converts_hdr_to_unorm() {
 }
 
 #[test]
+fn resampling_uses_pixel_centers_and_clamps_to_content() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    // The last row and column are outside the 3x3 capture; neither may bleed into the edges.
+    let pixels = |levels: &[u8]| {
+        levels.iter().flat_map(|&g| levels.iter().flat_map(move |&b| [b, g, 0, 255])).collect::<Vec<_>>()
+    };
+    let source = upload(&gpu.0, (4, 4), format, &pixels(&[0, 96, 240, 255]));
+    for (filter, expected) in [
+        (Filter::Bilinear, &[0, 24, 72, 132, 204, 240][..]),
+        (Filter::Bilinear, &[24, 204]),
+        (Filter::Area, &[32, 192]),
+        (Filter::Area, &[112]),
+    ] {
+        let n = expected.len() as u32;
+        let mut scaler = Scaler::new(&gpu.0, filter, (n, n), format).unwrap();
+        let full = RECT { left: 0, top: 0, right: n as i32, bottom: n as i32 };
+        let output = scaler.apply(&source, (3, 3), full).unwrap();
+        check_pixels(&gpu, &output, expected.len() * 4, &pixels(expected));
+    }
+}
+
+#[test]
 fn area_averages_one_white_column_in_four_to_a_flat_quarter() {
     let gpu = warp();
     let stripes: Vec<u8> = (0..64 * 16).flat_map(|i| if i % 4 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();

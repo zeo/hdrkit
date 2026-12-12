@@ -268,7 +268,19 @@ float4 resample(float4 position : SV_Position) : SV_Target {
     int last = int(dot(limit, axis)) - 1;
     float4 sum = 0;
     float total = 0;
-    [loop] for (int i = int(floor(c - r)); i <= int(ceil(c + r)); i++) {
+    // The sample centered at ceil(c+r)+0.5 is always outside the filter window.
+    int first = int(floor(c - r));
+    int stop = int(ceil(c + r));
+    // Linear interpolation needs only the two texel centers bracketing c.
+    if (FILTER == 0) {
+        first = int(floor(c - 0.5));
+        stop = first + 2;
+    } else if (FILTER == 1 && k >= 2 && k == floor(k)) {
+        // At an integer shrink ratio, the footprint covers exactly k whole texels.
+        first = int(c - 0.5 * k);
+        stop = first + int(k);
+    }
+    [loop] for (int i = first; i < stop; i++) {
         float w = weight(i + 0.5 - c, k);
         sum += w * frame.Load(int3(across + int2(axis) * clamp(i, 0, last), 0));
         total += w;
