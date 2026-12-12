@@ -277,3 +277,26 @@ fn area_averages_one_white_column_in_four_to_a_flat_quarter() {
     let blue: Vec<u8> = (0..4).flat_map(|y| (0..16).map(move |x| y * pitch + x * 4)).map(|i| bytes[i]).collect();
     assert!(blue.iter().all(|&b| (63..=65).contains(&b)), "{blue:?}");
 }
+
+#[test]
+fn bilinear_interpolates_signed_scrgb_and_clamps_both_edges() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let negative = half(0.5) | 0x8000;
+    let pixels = |xs: &[u16], ys: &[u16], blue: u16| {
+        ys.iter()
+            .flat_map(|&y| xs.iter().flat_map(move |&x| [x, y, blue, half(0.5)]))
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    // Only the first two columns and rows contain the capture. The blue channel starts at -0;
+    // accumulating it from +0 should yield +0, just as in the original loop.
+    let input = pixels(&[negative, half(3.5), half(12.0)], &[half(0.5), half(2.5), half(12.0)], 0x8000);
+    let source = upload(&gpu.0, (3, 3), format, &input);
+    let mut scaler = Scaler::new(&gpu.0, Filter::Bilinear, (4, 4), format).unwrap();
+    let full = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+    let output = scaler.apply(&source, (2, 2), full).unwrap();
+    let expected =
+        pixels(&[negative, half(0.5), half(2.5), half(3.5)], &[half(0.5), half(1.0), half(2.0), half(2.5)], 0);
+    check_pixels(&gpu, &output, 32, &expected);
+}

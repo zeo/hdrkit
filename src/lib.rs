@@ -266,20 +266,30 @@ float4 resample(float4 position : SV_Position) : SV_Target {
     float r = radius(k);
     int2 across = int2(floor(s * (1 - axis)));
     int last = int(dot(limit, axis)) - 1;
-    float4 sum = 0;
-    float total = 0;
     // The sample centered at ceil(c+r)+0.5 is always outside the filter window.
     int first = int(floor(c - r));
     int stop = int(ceil(c + r));
     // Linear interpolation needs only the two texel centers bracketing c.
     if (FILTER == 0) {
         first = int(floor(c - 0.5));
-        stop = first + 2;
+        // Keep the loop's operation order: reassociation can change FP16 rounding and signed zero.
+        precise float4 taps = 0;
+        precise float weights = 0;
+        [unroll] for (int j = 0; j < 2; j++) {
+            int i = first + j;
+            float w = weight((i - c) + 0.5, k);
+            float4 texel = frame.Load(int3(across + int2(axis) * clamp(i, 0, last), 0));
+            taps = mad(w, texel, taps);
+            weights += w;
+        }
+        return taps / weights;
     } else if (FILTER == 1 && k >= 2 && k == floor(k)) {
         // At an integer shrink ratio, the footprint covers exactly k whole texels.
         first = int(c - 0.5 * k);
         stop = first + int(k);
     }
+    float4 sum = 0;
+    float total = 0;
     [loop] for (int i = first; i < stop; i++) {
         float w = weight(i + 0.5 - c, k);
         sum += w * frame.Load(int3(across + int2(axis) * clamp(i, 0, last), 0));
