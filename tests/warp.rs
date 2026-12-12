@@ -1,6 +1,6 @@
 //! The shaders run on WARP, the software rasterizer every windows install ships, so these need no GPU.
 
-use hdrkit::windows::Win32::Foundation::{HMODULE, RECT};
+use hdrkit::windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, HMODULE, RECT};
 use hdrkit::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 use hdrkit::windows::Win32::Graphics::Direct3D11::*;
 use hdrkit::windows::Win32::Graphics::Dxgi::Common::*;
@@ -129,6 +129,17 @@ fn a_followed_display_matches_a_tonemap_built_for_it() {
         assert_eq!(a, b, "{nits} nits");
     }
     assert_ne!(before, read(&gpu, &followed.apply(&scrgb(&gpu.0, 150.0)).unwrap()).0[1]);
+}
+
+#[test]
+fn pq_rejects_invalid_target_rings() {
+    let (device, _) = warp();
+    let error = |size, count| Pq::new(&device, size, count).err().map(|e| e.code());
+    assert_eq!(error((2, 2), 0), Some(E_INVALIDARG));
+    assert_eq!(error((2, 2), usize::MAX), Some(E_OUTOFMEMORY));
+    for size in [(0, 2), (2, 0), (3, 2), (2, 3)] {
+        assert_eq!(error(size, 1), Some(E_INVALIDARG), "{size:?}");
+    }
 }
 
 #[test]

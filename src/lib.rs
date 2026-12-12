@@ -7,7 +7,7 @@
 pub use windows;
 use windows::core::{s, Error, Interface, Result, PCSTR};
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{E_FAIL, LUID, RECT};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -469,7 +469,18 @@ pub struct Pq {
 }
 
 impl Pq {
+    /// Allocates a ring of `count` P010 targets. At least one target is required, and both
+    /// output dimensions must be nonzero and even for the half-resolution chroma plane.
     pub fn new(device: &ID3D11Device, output: (u32, u32), count: usize) -> Result<Self> {
+        if count == 0 {
+            return Err(Error::new(E_INVALIDARG, "Pq needs at least one target"));
+        }
+        let (width, height) = output;
+        if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(Error::new(E_INVALIDARG, "P010 width and height must be nonzero and even"));
+        }
+        let mut targets = Vec::new();
+        targets.try_reserve_exact(count).map_err(|_| Error::from(E_OUTOFMEMORY))?;
         let program = Program::new(device, PQ, &[s!("luma"), s!("chroma")], &[])?;
         unsafe {
             let mut sampler = None;
@@ -485,7 +496,6 @@ impl Pq {
                 },
                 Some(&mut sampler),
             )?;
-            let mut targets = Vec::with_capacity(count);
             for _ in 0..count {
                 let texture = texture(device, output, DXGI_FORMAT_P010)?;
                 // the view format picks the plane: 16 bit luma, then 16 bit pairs of half size chroma
