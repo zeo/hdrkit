@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 pub use windows;
 use windows::core::{s, Error, Interface, Result, PCSTR};
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, LUID, RECT};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -84,7 +84,6 @@ fn output(monitor: HMONITOR) -> Result<DXGI_OUTPUT_DESC1> {
 }
 
 fn sdr_white(device: &[u16; 32]) -> Option<f32> {
-    let name = |s: &[u16]| s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())].to_vec();
     let header = |kind, size: usize, adapter: LUID, id| DISPLAYCONFIG_DEVICE_INFO_HEADER {
         r#type: kind,
         size: size as u32,
@@ -92,21 +91,38 @@ fn sdr_white(device: &[u16; 32]) -> Option<f32> {
         id,
     };
     unsafe {
-        let (mut path_count, mut mode_count) = (0, 0);
-        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).ok().ok()?;
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        )
-        .ok()
-        .ok()?;
-        paths.truncate(path_count as usize);
+        // Most active paths fit here with a source and target mode apiece. Still size first
+        // so larger desktops don't pay for a failed QueryDisplayConfig on every poll.
+        let mut local_paths = [DISPLAYCONFIG_PATH_INFO::default(); 4];
+        let mut local_modes = [DISPLAYCONFIG_MODE_INFO::default(); 8];
+        let mut overflow;
+        let mut retry = true;
+        let paths = loop {
+            let (mut path_count, mut mode_count) = (0, 0);
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).ok().ok()?;
+            let (n, m) = (path_count as usize, mode_count as usize);
+            let (paths, modes) = if n <= local_paths.len() && m <= local_modes.len() {
+                (&mut local_paths[..], &mut local_modes[..])
+            } else {
+                overflow = (vec![DISPLAYCONFIG_PATH_INFO::default(); n], vec![DISPLAYCONFIG_MODE_INFO::default(); m]);
+                (&mut overflow.0[..], &mut overflow.1[..])
+            };
+            let status = QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            );
+            // The topology may change between sizing and querying. Don't loop on a busy desktop.
+            if status == ERROR_INSUFFICIENT_BUFFER && retry {
+                retry = false;
+                continue;
+            }
+            status.ok().ok()?;
+            break &paths[..path_count as usize];
+        };
         paths.iter().find_map(|path| {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: header(
@@ -117,7 +133,9 @@ fn sdr_white(device: &[u16; 32]) -> Option<f32> {
                 ),
                 ..Default::default()
             };
-            if DisplayConfigGetDeviceInfo(&mut source.header) != 0 || name(&source.viewGdiDeviceName) != name(device) {
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0
+                || display_name(&source.viewGdiDeviceName) != display_name(device)
+            {
                 return None;
             }
             let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
@@ -134,6 +152,10 @@ fn sdr_white(device: &[u16; 32]) -> Option<f32> {
             nits.filter(|n| (SCRGB_WHITE..=10_000.0).contains(n))
         })
     }
+}
+
+fn display_name(s: &[u16; 32]) -> &[u16] {
+    &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]
 }
 
 fn white_level(status: i32, level: u32) -> Option<f32> {
@@ -909,6 +931,16 @@ mod tests {
         ] {
             assert!(!can_blit(&other, &dst, true, Filter::Area));
         }
+    }
+
+    #[test]
+    fn display_names_stop_at_the_first_nul_or_the_buffer_end() {
+        let mut name = [65; 32];
+        assert_eq!(display_name(&name), &name[..]);
+        name[3] = 0;
+        assert_eq!(display_name(&name), &[65; 3]);
+        name[0] = 0;
+        assert!(display_name(&name).is_empty());
     }
 
     #[test]
