@@ -348,7 +348,10 @@ pub struct Scaler {
     program: Program,
     pass: ID3D11Buffer,
     output: (ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32)),
-    middle: Option<(ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32))>,
+    middle: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    // A direct blit may retire the texture but keep its intended replacement
+    // size. A later resize can still use the same few rows of slack.
+    capacity: (u32, u32),
 }
 
 impl Scaler {
@@ -363,7 +366,14 @@ impl Scaler {
         )?;
         let texture = texture(device, size, format)?;
         let view = view(device, &texture, format)?;
-        Ok(Self { filter, program, pass: constants(device, 32)?, output: (texture, view, size), middle: None })
+        Ok(Self {
+            filter,
+            program,
+            pass: constants(device, 32)?,
+            output: (texture, view, size),
+            middle: None,
+            capacity: (0, 0),
+        })
     }
 
     /// Scales the `content` region of `source` into `dest` of the output and returns the output,
@@ -372,14 +382,14 @@ impl Scaler {
         let desc = description(source);
         let size = (desc.Width, desc.Height);
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
-        let (output, target_view, target) = &self.output;
-        if source != output
+        if source != &self.output.0
             && dest.right.checked_sub(dest.left) == Some(content.0 as i32)
             && dest.bottom.checked_sub(dest.top) == Some(content.1 as i32)
             && self.blit_unscaled(source, &desc, content, dest)?
         {
-            return Ok(output.clone());
+            return Ok(self.output.0.clone());
         }
+        let (output, target_view, target) = &self.output;
         let extent = ((dest.right - dest.left).max(1) as u32, (dest.bottom - dest.top).max(1) as u32);
         // Render only a target-width window (rounded to a pixel pair). Pan by shifting
         // the sample origin, not by reallocating, and keep the original sampling scale.
@@ -392,12 +402,14 @@ impl Scaler {
         // The two offsets sum to dest.left and keep visible columns inside the window.
         let shift = dest.left.clamp(-((extent.0 - width) as i32), 0);
         let between = (width, content.1);
-        if self.middle.as_ref().is_none_or(|m| !middle_fits(m.2, between)) {
-            let texture = texture(&self.program.device, between, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+        let capacity = if middle_fits(self.capacity, between) { self.capacity } else { between };
+        if self.middle.is_none() || self.capacity != capacity {
+            let texture = texture(&self.program.device, capacity, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
             let view = view(&self.program.device, &texture, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-            self.middle = Some((texture, view, between));
+            self.middle = Some((texture, view));
+            self.capacity = capacity;
         }
-        let (middle, middle_view, _) = self.middle.as_ref().expect("created");
+        let (middle, middle_view) = self.middle.as_ref().expect("created");
         let taps = |scale: f32| {
             if self.filter != Filter::Area || scale <= 1.0 {
                 return 0.0;
@@ -439,7 +451,7 @@ impl Scaler {
     // A window can occupy just the top-left part of a larger frame-pool texture. Transfer its
     // content without filtering the unused right/bottom edges or allocating an FP16 pass.
     fn blit_unscaled(
-        &self,
+        &mut self,
         source: &ID3D11Texture2D,
         src: &D3D11_TEXTURE2D_DESC,
         content: (u32, u32),
@@ -462,9 +474,6 @@ impl Scaler {
             || visible.top >= visible.bottom
             || (clipped && src.Format != dst.Format)
             || !can_blit(src, &dst, whole, self.filter)
-            // A crop needs no scratch, but use the resize path to retire an oversized one.
-            || (src.Format != dst.Format && self.middle.as_ref().is_some_and(|m| !middle_fits(m.2, content)))
-            || (clipped && self.middle.as_ref().is_some_and(|m| middle_oversized(m.2, content)))
             || unsafe { source.GetDevice()? } != self.program.device
         {
             return Ok(false);
@@ -481,6 +490,11 @@ impl Scaler {
                 upload(c, &self.pass, &values);
             };
             self.program.draw(source, setup, &[(0, view, viewport(dest.left, dest.top, content))])?;
+            // Don't allocate a replacement just to convert this frame.
+            if self.capacity != (0, 0) && !middle_fits(self.capacity, content) {
+                self.middle = None;
+                self.capacity = content;
+            }
             return Ok(true);
         }
         let c = &self.program.context;
@@ -515,6 +529,10 @@ impl Scaler {
                 );
             }
             lock.Leave();
+        }
+        if clipped && middle_oversized(self.capacity, content) {
+            self.middle = None;
+            self.capacity = (content.0.min(dst.Width.next_multiple_of(2)), content.1);
         }
         Ok(true)
     }

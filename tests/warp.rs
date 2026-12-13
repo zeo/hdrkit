@@ -232,6 +232,8 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
     let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
     let fp16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
     let source = upload(device, (8, 8), bgra, &[127; 8 * 8 * 4]);
+    // Prime the scaler with a resize that leaves over 64 KiB of excess scratch.
+    let tall = upload(device, (8, 1033), bgra, &[255; 8 * 1033 * 4]);
     let full = RECT { left: 0, top: 0, right: 8, bottom: 8 };
     let inset = RECT { left: 2, top: 2, right: 6, bottom: 6 };
     let crop = RECT { left: -2, top: 0, right: 6, bottom: 8 };
@@ -239,16 +241,7 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
     let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_PIPELINE_STATISTICS, MiscFlags: 0 };
     unsafe { device.CreateQuery(&desc, Some(&mut query)).unwrap() };
     let query = query.unwrap();
-    for (filter, format, content, dest, triangles) in [
-        (Filter::Area, bgra, (8, 8), full, 0),
-        (Filter::Area, bgra, (4, 4), inset, 0),
-        (Filter::Area, bgra, (8, 8), crop, 0),
-        (Filter::Area, rgba, (8, 8), full, 1),
-        (Filter::Area, fp16, (8, 8), full, 1),
-        (Filter::Lanczos, fp16, (8, 8), full, 2),
-        (Filter::Area, bgra, (8, 8), inset, 2),
-    ] {
-        let mut scaler = Scaler::new(device, filter, (8, 8), format).unwrap();
+    let draws = |scaler: &mut Scaler, content, dest| {
         unsafe { context.Begin(&query) };
         let output = scaler.apply(&source, content, dest).unwrap();
         unsafe { context.End(&query) };
@@ -273,7 +266,25 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
             assert!(start.elapsed().as_secs() < 5, "WARP pipeline statistics did not become ready");
             std::thread::yield_now();
         }
-        assert_eq!(stats.IAPrimitives, triangles, "{filter:?} {format:?} {content:?} {dest:?}");
+        stats.IAPrimitives
+    };
+    for (filter, format, content, dest, triangles) in [
+        (Filter::Area, bgra, (8, 8), full, 0),
+        (Filter::Area, bgra, (4, 4), inset, 0),
+        (Filter::Area, bgra, (8, 8), crop, 0),
+        (Filter::Area, rgba, (8, 8), full, 1),
+        (Filter::Area, fp16, (8, 8), full, 1),
+        (Filter::Lanczos, fp16, (8, 8), full, 2),
+        (Filter::Area, bgra, (8, 8), inset, 2),
+    ] {
+        let mut scaler = Scaler::new(device, filter, (8, 8), format).unwrap();
+        assert_eq!(draws(&mut scaler, content, dest), triangles, "{filter:?} {format:?} {content:?} {dest:?}");
+        scaler.apply(&tall, (8, 1033), full).unwrap();
+        assert_eq!(
+            draws(&mut scaler, content, dest),
+            triangles,
+            "after resize: {filter:?} {format:?} {content:?} {dest:?}"
+        );
     }
 }
 
