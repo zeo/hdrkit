@@ -222,6 +222,62 @@ fn restarted_scalers_use_their_own_device_and_filter() {
 }
 
 #[test]
+fn scaler_submits_only_the_required_fullscreen_triangles() {
+    use hdrkit::windows::core::Interface;
+    use hdrkit::windows::Win32::Foundation::S_OK;
+
+    let gpu = warp();
+    let (device, context) = &gpu;
+    let bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let fp16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let source = upload(device, (8, 8), bgra, &[127; 8 * 8 * 4]);
+    let full = RECT { left: 0, top: 0, right: 8, bottom: 8 };
+    let inset = RECT { left: 2, top: 2, right: 6, bottom: 6 };
+    let crop = RECT { left: -2, top: 0, right: 6, bottom: 8 };
+    let mut query = None;
+    let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_PIPELINE_STATISTICS, MiscFlags: 0 };
+    unsafe { device.CreateQuery(&desc, Some(&mut query)).unwrap() };
+    let query = query.unwrap();
+    for (filter, format, content, dest, triangles) in [
+        (Filter::Area, bgra, (8, 8), full, 0),
+        (Filter::Area, bgra, (4, 4), inset, 0),
+        (Filter::Area, bgra, (8, 8), crop, 0),
+        (Filter::Area, rgba, (8, 8), full, 1),
+        (Filter::Area, fp16, (8, 8), full, 1),
+        (Filter::Lanczos, fp16, (8, 8), full, 2),
+        (Filter::Area, bgra, (8, 8), inset, 2),
+    ] {
+        let mut scaler = Scaler::new(device, filter, (8, 8), format).unwrap();
+        unsafe { context.Begin(&query) };
+        let output = scaler.apply(&source, content, dest).unwrap();
+        unsafe { context.End(&query) };
+        read(&gpu, &output);
+        let mut stats = D3D11_QUERY_DATA_PIPELINE_STATISTICS::default();
+        let start = std::time::Instant::now();
+        loop {
+            // The Result wrapper loses S_FALSE (not ready), which must not count as zero draws.
+            let status = unsafe {
+                (context.vtable().GetData)(
+                    context.as_raw(),
+                    query.as_raw(),
+                    std::ptr::addr_of_mut!(stats).cast(),
+                    size_of_val(&stats) as u32,
+                    0,
+                )
+            };
+            status.ok().unwrap();
+            if status == S_OK {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 5, "WARP pipeline statistics did not become ready");
+            std::thread::yield_now();
+        }
+        assert_eq!(stats.IAPrimitives, triangles, "{filter:?} {format:?} {content:?} {dest:?}");
+    }
+}
+
+#[test]
 fn every_filter_is_identity_at_one_to_one() {
     let gpu = warp();
     let gradient: Vec<u8> = (0..=255u8).flat_map(|i| [i, 255 - i, i / 2, i ^ 0x55]).collect();
