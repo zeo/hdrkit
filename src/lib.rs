@@ -339,6 +339,29 @@ impl Filter {
             .into_iter()
             .find(|f| format!("{f:?}").eq_ignore_ascii_case(name))
     }
+
+    fn area_taps(self, scale: f32, format: DXGI_FORMAT) -> f32 {
+        if self != Filter::Area || scale <= 1.0 {
+            return 0.0;
+        }
+        let fraction = scale.fract();
+        if fraction == 0.0 {
+            return scale;
+        }
+        // Skip fractional zero weights only on finite inputs (0 * infinity is NaN).
+        if !matches!(format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM) {
+            return 0.0;
+        }
+        // At n + 1/q, the last phase starts (q-1)/q into a texel, so every
+        // footprint spans n+1 texels. Limit q to powers of two through 512:
+        // half steps of 1/1024 are still exact in f32 up to the 16K texture limit.
+        let units = fraction * 512.0;
+        if units.fract() == 0.0 && (units as u32).is_power_of_two() {
+            scale.ceil()
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Resamples the content of a frame into a rect of a fixed size target, black around it.
@@ -410,20 +433,7 @@ impl Scaler {
             self.capacity = capacity;
         }
         let (middle, middle_view) = self.middle.as_ref().expect("created");
-        let taps = |scale: f32| {
-            if self.filter != Filter::Area || scale <= 1.0 {
-                return 0.0;
-            }
-            // With a quarter- or half-texel fraction each footprint touches ceil(scale)
-            // texels, even when its start moves between phases. Skip the extra zero
-            // weight only for finite inputs (0 * infinity is NaN).
-            let unorm = matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM);
-            match scale.fract() {
-                0.0 => scale,
-                0.25 | 0.5 if unorm => scale.ceil(),
-                _ => 0.0,
-            }
-        };
+        let taps = |scale| self.filter.area_taps(scale, desc.Format);
         let sx = content.0 as f32 / extent.0 as f32;
         let sy = content.1 as f32 / extent.1 as f32;
         let across = [shift as f32, 0.0, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
@@ -980,6 +990,21 @@ mod tests {
         assert!(!covers(RECT { bottom: 3, ..crop }));
         assert!(!covers(RECT { left: i32::MIN, ..crop }));
         assert!(!covers(RECT { bottom: 16_384, ..crop }));
+    }
+
+    #[test]
+    fn area_limits_fixed_taps_to_exact_footprints() {
+        let unorm = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let taps = |scale| Filter::Area.area_taps(scale, unorm);
+        for q in [2, 4, 8, 16, 32, 64, 128, 256, 512] {
+            assert_eq!(taps(1.0 + 1.0 / q as f32), 2.0);
+            assert_eq!(taps(3.0 + 1.0 / q as f32), 4.0);
+        }
+        for scale in [0.5, 1.0, 1.375, 1.75, 4.0 / 3.0, 1.0 + 1.0 / 1024.0] {
+            assert_eq!(taps(scale), 0.0);
+        }
+        assert_eq!(Filter::Area.area_taps(1.125, DXGI_FORMAT_R16G16B16A16_FLOAT), 0.0);
+        assert_eq!(Filter::Bicubic.area_taps(1.125, unorm), 0.0);
     }
 
     #[test]

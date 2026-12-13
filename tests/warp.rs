@@ -650,20 +650,28 @@ fn area_respects_half_texel_coverage_on_both_axes() {
 }
 
 #[test]
-fn area_averages_all_four_phases_of_a_five_to_four_shrink() {
+fn area_averages_all_phases_of_five_to_four_and_nine_to_eight_shrinks() {
     let gpu = warp();
     let square = |levels: &[u8]| {
         levels.iter().flat_map(|&y| levels.iter().flat_map(move |&x| [x, y, 255 - x, 255 - y])).collect::<Vec<_>>()
     };
-    let src = square(&[0, 100, 200, 50, 250]);
-    // The four pairs of weights are 4:1, 3:2, 2:3 and 1:4 on each axis.
-    let expected = square(&[20, 140, 110, 210]);
-    let full = RECT { left: 0, top: 0, right: 4, bottom: 4 };
-    for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM] {
-        let input = upload(&gpu.0, (5, 5), format, &src);
-        let mut scaler = Scaler::new(&gpu.0, Filter::Area, (4, 4), format).unwrap();
-        let out = scaler.apply(&input, (5, 5), full).unwrap();
-        check_pixels(&gpu, &out, 16, &expected);
+    let cases: &[(&[u8], &[u8])] = &[
+        // Successive weight pairs are 4:1 through 1:4, then 8:1 through 1:8.
+        (&[0, 100, 200, 50, 250], &[20, 140, 110, 210]),
+        (&[0, 180, 0, 180, 0, 180, 0, 180, 0], &[20, 140, 60, 100, 100, 60, 140, 20]),
+    ];
+    for &(source, expected) in cases {
+        let side = expected.len() as u32;
+        let size = (source.len() as u32, source.len() as u32);
+        let source = square(source);
+        let expected = square(expected);
+        let full = RECT { left: 0, top: 0, right: side as i32, bottom: side as i32 };
+        for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM] {
+            let input = upload(&gpu.0, size, format, &source);
+            let mut scaler = Scaler::new(&gpu.0, Filter::Area, (side, side), format).unwrap();
+            let out = scaler.apply(&input, size, full).unwrap();
+            check_pixels(&gpu, &out, side as usize * 4, &expected);
+        }
     }
 }
 
