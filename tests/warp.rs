@@ -473,6 +473,24 @@ fn area_respects_half_texel_coverage_on_both_axes() {
 }
 
 #[test]
+fn area_averages_all_four_phases_of_a_five_to_four_shrink() {
+    let gpu = warp();
+    let square = |levels: &[u8]| {
+        levels.iter().flat_map(|&y| levels.iter().flat_map(move |&x| [x, y, 255 - x, 255 - y])).collect::<Vec<_>>()
+    };
+    let src = square(&[0, 100, 200, 50, 250]);
+    // The four pairs of weights are 4:1, 3:2, 2:3 and 1:4 on each axis.
+    let expected = square(&[20, 140, 110, 210]);
+    let full = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+    for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM] {
+        let input = upload(&gpu.0, (5, 5), format, &src);
+        let mut scaler = Scaler::new(&gpu.0, Filter::Area, (4, 4), format).unwrap();
+        let out = scaler.apply(&input, (5, 5), full).unwrap();
+        check_pixels(&gpu, &out, 16, &expected);
+    }
+}
+
+#[test]
 fn area_averages_one_white_column_in_four_to_a_flat_quarter() {
     let gpu = warp();
     let stripes: Vec<u8> = (0..64 * 16).flat_map(|i| if i % 4 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();

@@ -361,12 +361,13 @@ impl Scaler {
             if self.filter != Filter::Area || scale <= 1.0 {
                 return 0.0;
             }
-            // Half-integral footprints alternate whole and half-texel starts. Skip the
-            // extra zero-weight tap only for finite inputs (0 * infinity is NaN).
+            // With a quarter- or half-texel fraction each footprint touches ceil(scale)
+            // texels, even when its start moves between phases. Skip the extra zero
+            // weight only for finite inputs (0 * infinity is NaN).
             let unorm = matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM);
             match scale.fract() {
                 0.0 => scale,
-                0.5 if unorm => scale.ceil(),
+                0.25 | 0.5 if unorm => scale.ceil(),
                 _ => 0.0,
             }
         };
