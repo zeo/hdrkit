@@ -322,7 +322,7 @@ impl Filter {
 pub struct Scaler {
     program: Program,
     pass: ID3D11Buffer,
-    output: (ID3D11Texture2D, ID3D11RenderTargetView),
+    output: (ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32)),
     middle: Option<(ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32))>,
 }
 
@@ -331,7 +331,7 @@ impl Scaler {
         let program = Program::new(device, RESAMPLE, &[s!("resample")], &[(s!("FILTER"), filter as u8 as f32)])?;
         let texture = texture(device, size, format)?;
         let view = view(device, &texture, format)?;
-        Ok(Self { program, pass: constants(device, 32)?, output: (texture, view), middle: None })
+        Ok(Self { program, pass: constants(device, 32)?, output: (texture, view, size), middle: None })
     }
 
     /// Scales the `content` region of `source` into `dest` of the output and returns the output,
@@ -365,12 +365,15 @@ impl Scaler {
             upload(c, &self.pass, &values);
         };
         self.program.draw(source, |c| bind(c, [0.0, 0.0], across), &[(0, middle_view, viewport(0, 0, between))])?;
-        let (output, view) = &self.output;
-        let clear = |c: &ID3D11DeviceContext| unsafe {
-            c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
+        let (output, view, target) = &self.output;
+        let setup = |c: &ID3D11DeviceContext| unsafe {
+            // A full viewport overwrites every pixel. Clear only when padding may remain.
+            if dest != (RECT { left: 0, top: 0, right: target.0 as i32, bottom: target.1 as i32 }) {
+                c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
+            }
             bind(c, [dest.left as f32, dest.top as f32], down);
         };
-        self.program.draw(middle, clear, &[(0, view, viewport(dest.left, dest.top, extent))])?;
+        self.program.draw(middle, setup, &[(0, view, viewport(dest.left, dest.top, extent))])?;
         Ok(output.clone())
     }
 
@@ -383,7 +386,7 @@ impl Scaler {
         content: (u32, u32),
         dest: RECT,
     ) -> Result<bool> {
-        let (output, view) = &self.output;
+        let (output, view, _) = &self.output;
         let dst = description(output);
         let fills = content == (dst.Width, dst.Height);
         let whole = fills && content == (src.Width, src.Height);

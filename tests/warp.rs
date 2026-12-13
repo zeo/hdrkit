@@ -308,6 +308,24 @@ fn resampling_uses_pixel_centers_and_clamps_to_content() {
 }
 
 #[test]
+fn resizing_clears_uncovered_pixels_even_when_the_viewport_is_target_sized() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let mut scaler = Scaler::new(&gpu.0, Filter::Bilinear, (6, 4), format).unwrap();
+    let full = RECT { left: 0, top: 0, right: 6, bottom: 4 };
+    // Same dimensions, but the top row and left column are outside the shifted viewport.
+    let shifted = RECT { left: 1, top: 1, right: 7, bottom: 5 };
+    for (rect, pixel) in [(full, [255, 0, 0, 255]), (shifted, [0, 128, 0, 64]), (full, [0, 0, 255, 128])] {
+        let input = upload(&gpu.0, (3, 2), format, &pixel.repeat(6));
+        let output = scaler.apply(&input, (3, 2), rect).unwrap();
+        let expected = (0..24)
+            .flat_map(|i| if i % 6 < rect.left || i / 6 < rect.top { [0, 0, 0, 255] } else { pixel })
+            .collect::<Vec<_>>();
+        check_pixels(&gpu, &output, 24, &expected);
+    }
+}
+
+#[test]
 fn area_averages_one_white_column_in_four_to_a_flat_quarter() {
     let gpu = warp();
     let stripes: Vec<u8> = (0..64 * 16).flat_map(|i| if i % 4 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();
