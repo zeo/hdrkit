@@ -472,12 +472,12 @@ impl Scaler {
         let whole = !clipped && fills && content == (src.Width, src.Height);
         if visible.left >= visible.right
             || visible.top >= visible.bottom
-            || (clipped && src.Format != dst.Format)
             || !can_blit(src, &dst, whole, self.filter)
             || unsafe { source.GetDevice()? } != self.program.device
         {
             return Ok(false);
         }
+        let between = (content.0.min(dst.Width.next_multiple_of(2)), content.1);
         if src.Format != dst.Format {
             // At 1:1 the first pass can write the target directly. The views handle
             // channel order and, for an FP16 output, the same rounding as the intermediate.
@@ -485,15 +485,16 @@ impl Scaler {
                 if !fills {
                     c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
                 }
-                // This conversion reads plain UNORM texels at their centers. Area needs just one tap.
+                // A draw clips to the target, but sampling still starts at the
+                // original destination offset. Area needs just one tap at 1:1.
                 let values = [dest.left as f32, dest.top as f32, 1.0, 1.0, 1.0, 0.0, content.0 as f32, 1.0];
                 upload(c, &self.pass, &values);
             };
             self.program.draw(source, setup, &[(0, view, viewport(dest.left, dest.top, content))])?;
             // Don't allocate a replacement just to convert this frame.
-            if self.capacity != (0, 0) && !middle_fits(self.capacity, content) {
+            if (clipped || self.capacity != (0, 0)) && !middle_fits(self.capacity, between) {
                 self.middle = None;
-                self.capacity = content;
+                self.capacity = between;
             }
             return Ok(true);
         }
@@ -532,7 +533,7 @@ impl Scaler {
         }
         if clipped && middle_oversized(self.capacity, content) {
             self.middle = None;
-            self.capacity = (content.0.min(dst.Width.next_multiple_of(2)), content.1);
+            self.capacity = between;
         }
         Ok(true)
     }

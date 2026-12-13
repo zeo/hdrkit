@@ -274,6 +274,9 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
         (Filter::Area, bgra, (8, 8), crop, 0),
         (Filter::Area, rgba, (8, 8), full, 1),
         (Filter::Area, fp16, (8, 8), full, 1),
+        (Filter::Area, rgba, (8, 8), crop, 1),
+        (Filter::Area, fp16, (8, 8), crop, 1),
+        (Filter::Lanczos, fp16, (8, 8), crop, 2),
         (Filter::Lanczos, fp16, (8, 8), full, 2),
         (Filter::Area, bgra, (8, 8), inset, 2),
     ] {
@@ -414,17 +417,26 @@ fn unscaled_crop_offsets_both_axes_and_clears_uncovered_pixels() {
     let center = RECT { left: -1, top: -1, right: 5, bottom: 4 };
     let mixed = RECT { left: -1, top: 1, right: 3, bottom: 4 };
     let outside = RECT { left: 4, top: 0, right: 10, bottom: 5 };
-    for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM] {
-        let src = upload(&gpu.0, (7, 6), format, &pixels);
-        let mut scaler = Scaler::new(&gpu.0, Filter::Lanczos, (4, 3), format).unwrap();
+    let bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    for (from, to) in [(bgra, bgra), (rgba, rgba), (bgra, rgba), (rgba, bgra)] {
+        let converted = |i| {
+            let mut p = pixel(i);
+            if from != to {
+                p.swap(0, 2);
+            }
+            p
+        };
+        let src = upload(&gpu.0, (7, 6), from, &pixels);
+        let mut scaler = Scaler::new(&gpu.0, Filter::Lanczos, (4, 3), to).unwrap();
         let out = scaler.apply(&src, (6, 5), center).unwrap();
-        let cropped: Vec<_> = [8, 9, 10, 11, 15, 16, 17, 18, 22, 23, 24, 25].into_iter().flat_map(pixel).collect();
+        let cropped: Vec<_> = [8, 9, 10, 11, 15, 16, 17, 18, 22, 23, 24, 25].into_iter().flat_map(converted).collect();
         check_pixels(&gpu, &out, 16, &cropped);
 
         assert_eq!(out, scaler.apply(&src, (4, 3), mixed).unwrap());
         let mut expected = [0, 0, 0, 255].repeat(12);
-        expected[16..28].copy_from_slice(&pixels[4..16]);
-        expected[32..44].copy_from_slice(&pixels[32..44]);
+        expected[16..28].copy_from_slice(&[converted(1), converted(2), converted(3)].concat());
+        expected[32..44].copy_from_slice(&[converted(8), converted(9), converted(10)].concat());
         check_pixels(&gpu, &out, 16, &expected);
 
         assert_eq!(out, scaler.apply(&src, (6, 5), outside).unwrap());
