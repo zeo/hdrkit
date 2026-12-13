@@ -293,6 +293,33 @@ fn unscaled_channel_conversion_preserves_alpha_crop_and_black_padding() {
 }
 
 #[test]
+fn unscaled_crop_offsets_both_axes_and_clears_uncovered_pixels() {
+    let gpu = warp();
+    let pixel = |i: u8| [i, 255 - i, i * 2, i * 5];
+    let pixels: Vec<_> = (0..42).flat_map(pixel).collect();
+    let center = RECT { left: -1, top: -1, right: 5, bottom: 4 };
+    let mixed = RECT { left: -1, top: 1, right: 3, bottom: 4 };
+    let outside = RECT { left: 4, top: 0, right: 10, bottom: 5 };
+    for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM] {
+        let src = upload(&gpu.0, (7, 6), format, &pixels);
+        let mut scaler = Scaler::new(&gpu.0, Filter::Lanczos, (4, 3), format).unwrap();
+        let out = scaler.apply(&src, (6, 5), center).unwrap();
+        let cropped: Vec<_> = [8, 9, 10, 11, 15, 16, 17, 18, 22, 23, 24, 25].into_iter().flat_map(pixel).collect();
+        check_pixels(&gpu, &out, 16, &cropped);
+
+        assert_eq!(out, scaler.apply(&src, (4, 3), mixed).unwrap());
+        let mut expected = [0, 0, 0, 255].repeat(12);
+        expected[16..28].copy_from_slice(&pixels[4..16]);
+        expected[32..44].copy_from_slice(&pixels[32..44]);
+        check_pixels(&gpu, &out, 16, &expected);
+
+        assert_eq!(out, scaler.apply(&src, (6, 5), outside).unwrap());
+        check_pixels(&gpu, &out, 16, &[0, 0, 0, 255].repeat(12));
+        check_pixels(&gpu, &src, 28, &pixels);
+    }
+}
+
+#[test]
 fn unscaled_window_clips_at_the_target_and_can_read_the_previous_output() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;

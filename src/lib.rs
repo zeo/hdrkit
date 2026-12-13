@@ -388,16 +388,24 @@ impl Scaler {
     ) -> Result<bool> {
         let (output, view, _) = &self.output;
         let dst = description(output);
-        let fills = content == (dst.Width, dst.Height);
-        let whole = fills && content == (src.Width, src.Height);
-        // Out-of-bounds copies aren't clipped like draws. Leave those to the shader.
-        if dest.left < 0
-            || dest.top < 0
-            || dest.right > dst.Width as i32
-            || dest.bottom > dst.Height as i32
+        // A draw clips automatically. A copy needs the intersection in both coordinate spaces.
+        let target = RECT { left: 0, top: 0, right: dst.Width as i32, bottom: dst.Height as i32 };
+        let visible = RECT {
+            left: dest.left.max(0),
+            top: dest.top.max(0),
+            right: dest.right.min(target.right),
+            bottom: dest.bottom.min(target.bottom),
+        };
+        let clipped = visible != dest;
+        let fills = visible == target;
+        let whole = !clipped && fills && content == (src.Width, src.Height);
+        if visible.left >= visible.right
+            || visible.top >= visible.bottom
+            || (clipped && src.Format != dst.Format)
             || !can_blit(src, &dst, whole)
-            // After a resize, let the two-pass path replace mismatched scratch as usual.
+            // A crop needs no scratch, but use the resize path to retire an oversized one.
             || (src.Format != dst.Format && self.middle.as_ref().is_some_and(|m| !middle_fits(m.2, content)))
+            || (clipped && self.middle.as_ref().is_some_and(|m| middle_oversized(m.2, content)))
             || unsafe { source.GetDevice()? } != self.program.device
         {
             return Ok(false);
@@ -426,8 +434,26 @@ impl Scaler {
                 if !fills {
                     c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
                 }
-                let region = D3D11_BOX { right: content.0, bottom: content.1, back: 1, ..Default::default() };
-                c.CopySubresourceRegion(output, 0, dest.left as u32, dest.top as u32, 0, source, 0, Some(&region));
+                // The caller checked that dest spans exactly content. Subtracting its origin from
+                // any edge of the nonempty intersection stays within the source content.
+                let region = D3D11_BOX {
+                    left: (visible.left - dest.left) as u32,
+                    top: (visible.top - dest.top) as u32,
+                    right: (visible.right - dest.left) as u32,
+                    bottom: (visible.bottom - dest.top) as u32,
+                    back: 1,
+                    ..Default::default()
+                };
+                c.CopySubresourceRegion(
+                    output,
+                    0,
+                    visible.left as u32,
+                    visible.top as u32,
+                    0,
+                    source,
+                    0,
+                    Some(&region),
+                );
             }
             lock.Leave();
         }
@@ -438,10 +464,14 @@ impl Scaler {
 // Both passes use only the active viewport, including the vertical shader's explicit
 // texel limits. Absorb small capture-size changes but don't pin a large old scratch texture.
 fn middle_fits(capacity: (u32, u32), active: (u32, u32)) -> bool {
+    active.0 <= capacity.0 && active.1 <= capacity.1 && !middle_oversized(capacity, active)
+}
+
+fn middle_oversized(capacity: (u32, u32), active: (u32, u32)) -> bool {
     // 64 KiB of RGBA16F covers four 1920-wide rows or two at 3840.
     const SPARE_TEXELS: u64 = 64 * 1024 / 8;
     let texels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
-    active.0 <= capacity.0 && active.1 <= capacity.1 && texels(capacity) - texels(active) <= SPARE_TEXELS
+    texels(capacity).saturating_sub(texels(active)) > SPARE_TEXELS
 }
 
 /// Full viewport pixel shader passes from one texture, compiled at startup with the
@@ -793,6 +823,8 @@ mod tests {
         assert!(!middle_fits(size, (4097, 2159)));
         assert!(!middle_fits(size, (4094, 2161)));
         assert!(!middle_fits(size, (640, 360)));
+        assert!(middle_oversized(size, (640, 360)));
+        assert!(!middle_oversized((640, 360), size));
     }
 
     #[test]
