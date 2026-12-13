@@ -1,6 +1,6 @@
 # hdrkit
 
-D3D11 pixel shaders and display queries for capturing an HDR Windows desktop. It's the color code shared by [capscr](https://github.com/zeo/capscr) and memory, a game clipper.
+D3D11 pixel shaders and display queries for capturing an HDR Windows desktop. For an example of handling a display that switches between SDR and HDR mid-recording, see [Clip’s capture pipeline](https://github.com/zeo/clip/blob/6a935e4ca196c783a33dc92b3e0bdcd511cfe5f9/src/capture.rs#L300-L371).
 
 With HDR on, the compositor hands you scRGB FP16: linear light where 1.0 is 80 nits and SDR white sits wherever the "SDR content brightness" slider put it. At 240 nits that's 3.0. Clip it straight to 8-bit and every SDR window comes out blown out. hdrkit reads the slider and the panel peak for one monitor, then turns frames into something an encoder or a PNG can take.
 
@@ -27,7 +27,7 @@ let sdr = tonemap.apply(&frame)?; // B8G8R8A8_UNORM, the size of frame, reused b
 
 When `display` returns something different, say after the SDR brightness slider moves, pass it to `tonemap.follow`. The curve lives in a constant buffer, so following a change compiles nothing and costs no frame.
 
-The API uses `windows` 0.62 types, and the crate re-exports that version as `hdrkit::windows`. Code on another `windows` version can share one device by passing it across with `Interface::into_raw` and `from_raw`. Or it can do its capture entirely in `hdrkit::windows` types, like capscr's Desktop Duplication path.
+The API uses `windows` 0.62 types, and the crate re-exports that version as `hdrkit::windows`. Code on another `windows` version can share one device by passing it across with `Interface::into_raw` and `from_raw`. Or it can do its capture entirely in `hdrkit::windows` types.
 
 ## test
 
