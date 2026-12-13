@@ -350,6 +350,31 @@ fn resizing_clears_uncovered_pixels_even_when_the_viewport_is_target_sized() {
 }
 
 #[test]
+fn resizing_reads_only_the_active_part_of_the_intermediate() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let large = upload(&gpu.0, (13, 12), format, &red.repeat(13 * 12));
+    // The unused source border and the previous intermediate both contain red.
+    let pixels: Vec<_> = (0..156).flat_map(|i| if i % 13 < 11 && i / 13 < 10 { green } else { red }).collect();
+    let small = upload(&gpu.0, (13, 12), format, &pixels);
+    let full = RECT { left: 0, top: 0, right: 10, bottom: 8 };
+    let inset = RECT { left: 1, top: 1, right: 9, bottom: 7 };
+    let expected: Vec<_> = (0..80)
+        .flat_map(|i| if (1..9).contains(&(i % 10)) && (1..7).contains(&(i / 10)) { green } else { [0, 0, 0, 255] })
+        .collect();
+    for filter in [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos] {
+        let mut scaler = Scaler::new(&gpu.0, filter, (10, 8), format).unwrap();
+        let output = scaler.apply(&large, (13, 12), full).unwrap();
+        assert_eq!(output, scaler.apply(&small, (11, 10), inset).unwrap());
+        check_pixels(&gpu, &output, 40, &expected);
+        assert_eq!(output, scaler.apply(&large, (13, 12), full).unwrap());
+        check_pixels(&gpu, &output, 40, &red.repeat(80));
+    }
+}
+
+#[test]
 fn area_averages_one_white_column_in_four_to_a_flat_quarter() {
     let gpu = warp();
     let stripes: Vec<u8> = (0..64 * 16).flat_map(|i| if i % 4 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();

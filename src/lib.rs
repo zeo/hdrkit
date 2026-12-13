@@ -350,7 +350,7 @@ impl Scaler {
         }
         let extent = ((dest.right - dest.left).max(1) as u32, (dest.bottom - dest.top).max(1) as u32);
         let between = (extent.0, content.1);
-        if self.middle.as_ref().is_none_or(|m| m.2 != between) {
+        if self.middle.as_ref().is_none_or(|m| !middle_fits(m.2, between)) {
             let texture = texture(&self.program.device, between, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
             let view = view(&self.program.device, &texture, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
             self.middle = Some((texture, view, between));
@@ -417,6 +417,15 @@ impl Scaler {
         }
         Ok(true)
     }
+}
+
+// Both passes use only the active viewport, including the vertical shader's explicit
+// texel limits. Absorb small capture-size changes but don't pin a large old scratch texture.
+fn middle_fits(capacity: (u32, u32), active: (u32, u32)) -> bool {
+    // 64 KiB of RGBA16F covers four 1920-wide rows or two at 3840.
+    const SPARE_TEXELS: u64 = 64 * 1024 / 8;
+    let texels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
+    active.0 <= capacity.0 && active.1 <= capacity.1 && texels(capacity) - texels(active) <= SPARE_TEXELS
 }
 
 /// Full viewport pixel shader passes from one texture, compiled at startup with the
@@ -758,6 +767,17 @@ fn rolloff(display: Display) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intermediate_reuse_is_bounded_and_fits_both_axes() {
+        let size = (4096, 2160);
+        assert!(middle_fits(size, size));
+        assert!(middle_fits(size, (4096, 2158)));
+        assert!(!middle_fits(size, (4096, 2157)));
+        assert!(!middle_fits(size, (4097, 2159)));
+        assert!(!middle_fits(size, (4094, 2161)));
+        assert!(!middle_fits(size, (640, 360)));
+    }
 
     #[test]
     fn white_level_is_thousandths_of_scrgb_white() {
