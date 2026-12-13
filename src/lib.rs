@@ -372,7 +372,7 @@ impl Scaler {
         let desc = description(source);
         let size = (desc.Width, desc.Height);
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
-        let output = &self.output.0;
+        let (output, target_view, target) = &self.output;
         if source != output
             && dest.right.checked_sub(dest.left) == Some(content.0 as i32)
             && dest.bottom.checked_sub(dest.top) == Some(content.1 as i32)
@@ -381,7 +381,17 @@ impl Scaler {
             return Ok(output.clone());
         }
         let extent = ((dest.right - dest.left).max(1) as u32, (dest.bottom - dest.top).max(1) as u32);
-        let between = (extent.0, content.1);
+        // Render only a target-width window (rounded to a pixel pair). Pan by shifting
+        // the sample origin, not by reallocating, and keep the original sampling scale.
+        // Let unsupported widths fail texture creation as before.
+        let width = if extent.0 <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION {
+            extent.0.min(target.0.next_multiple_of(2))
+        } else {
+            extent.0
+        };
+        // The two offsets sum to dest.left and keep visible columns inside the window.
+        let shift = dest.left.clamp(-((extent.0 - width) as i32), 0);
+        let between = (width, content.1);
         if self.middle.as_ref().is_none_or(|m| !middle_fits(m.2, between)) {
             let texture = texture(&self.program.device, between, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
             let view = view(&self.program.device, &texture, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
@@ -404,18 +414,17 @@ impl Scaler {
         };
         let sx = content.0 as f32 / extent.0 as f32;
         let sy = content.1 as f32 / extent.1 as f32;
-        let across = [0.0, 0.0, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
-        let down = [dest.left as f32, dest.top as f32, 1.0, sy, 0.0, 1.0, taps(sy), content.1 as f32];
+        let across = [shift as f32, 0.0, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
+        let down = [(dest.left - shift) as f32, dest.top as f32, 1.0, sy, 0.0, 1.0, taps(sy), content.1 as f32];
         self.program.draw(source, |c| upload(c, &self.pass, &across), &[(0, middle_view, viewport(0, 0, between))])?;
-        let (output, view, target) = &self.output;
         let setup = |c: &ID3D11DeviceContext| unsafe {
             // A full viewport overwrites every pixel. Clear only when padding may remain.
             if dest != (RECT { left: 0, top: 0, right: target.0 as i32, bottom: target.1 as i32 }) {
-                c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
+                c.ClearRenderTargetView(target_view, &[0.0, 0.0, 0.0, 1.0]);
             }
             upload(c, &self.pass, &down);
         };
-        self.program.draw(middle, setup, &[(0, view, viewport(dest.left, dest.top, extent))])?;
+        self.program.draw(middle, setup, &[(0, target_view, viewport(dest.left, dest.top, extent))])?;
         Ok(output.clone())
     }
 

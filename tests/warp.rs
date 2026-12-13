@@ -505,6 +505,37 @@ fn resizing_clears_uncovered_pixels_even_when_the_viewport_is_target_sized() {
 }
 
 #[test]
+fn an_overwide_resize_matches_the_visible_columns_of_the_full_image() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let pixels: Vec<u8> =
+        (0..31 * 13).flat_map(|i| [i as u8, (i * 37) as u8, (i * 89) as u8, (i * 11) as u8]).collect();
+    let source = upload(&gpu.0, (31, 13), format, &pixels);
+    let dest = RECT { left: 0, top: 0, right: 23, bottom: 9 };
+    for filter in [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos] {
+        let mut full = Scaler::new(&gpu.0, filter, (23, 9), format).unwrap();
+        let mut crop = Scaler::new(&gpu.0, filter, (9, 9), format).unwrap();
+        let (image, pitch) = read(&gpu, &full.apply(&source, (31, 13), dest).unwrap());
+        for left in [-14, -7, 0, -18, 2, -23] {
+            let frame = crop.apply(&source, (31, 13), RECT { left, right: left + 23, ..dest }).unwrap();
+            let mut expected = Vec::new();
+            for row in image.chunks_exact(pitch) {
+                for x in 0..9 {
+                    let i = x - left;
+                    if (0..23).contains(&i) {
+                        let at = i as usize * 4;
+                        expected.extend_from_slice(&row[at..at + 4]);
+                    } else {
+                        expected.extend_from_slice(&[0, 0, 0, 255]);
+                    }
+                }
+            }
+            check_pixels(&gpu, &frame, 9 * 4, &expected);
+        }
+    }
+}
+
+#[test]
 fn resizing_reads_only_the_active_part_of_the_intermediate() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;
