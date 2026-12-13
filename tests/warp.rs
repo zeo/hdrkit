@@ -293,23 +293,26 @@ fn unscaled_channel_conversion_preserves_alpha_crop_and_black_padding() {
 }
 
 #[test]
-fn unscaled_sdr_to_float_matches_a_two_pass_conversion() {
+fn unscaled_unorm_conversions_match_a_two_pass_reference() {
     let gpu = warp();
+    let bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
     let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
     let pixels: Vec<_> = (0..=255u8).flat_map(|x| [x, 255 - x, x ^ 0x55, x.wrapping_mul(3)]).collect();
     // Duplicate each row and average the pairs to force two passes without changing a pixel.
     let doubled: Vec<_> = pixels.chunks(64).flat_map(|row| row.iter().chain(row)).copied().collect();
     let dest = RECT { left: 1, top: 1, right: 17, bottom: 17 };
-    for from in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM] {
+    for (from, to) in [(bgra, fp), (rgba, fp), (bgra, rgba), (rgba, bgra)] {
+        let row_bytes = if to == fp { 18 * 8 } else { 18 * 4 };
         let taller = upload(&gpu.0, (16, 32), from, &doubled);
-        let mut reference = Scaler::new(&gpu.0, Filter::Area, (18, 18), fp).unwrap();
+        let mut reference = Scaler::new(&gpu.0, Filter::Area, (18, 18), to).unwrap();
         let (bytes, pitch) = read(&gpu, &reference.apply(&taller, (16, 32), dest).unwrap());
-        let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..18 * 8]).copied().collect();
+        let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..row_bytes]).copied().collect();
         let src = upload(&gpu.0, (16, 16), from, &pixels);
         for filter in [Filter::Bilinear, Filter::Area, Filter::Bicubic] {
-            let mut scaler = Scaler::new(&gpu.0, filter, (18, 18), fp).unwrap();
+            let mut scaler = Scaler::new(&gpu.0, filter, (18, 18), to).unwrap();
             let out = scaler.apply(&src, (16, 16), dest).unwrap();
-            check_pixels(&gpu, &out, 18 * 8, &expected);
+            check_pixels(&gpu, &out, row_bytes, &expected);
         }
     }
 }

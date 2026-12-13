@@ -427,7 +427,8 @@ impl Scaler {
                 if !fills {
                     c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
                 }
-                let values = [dest.left as f32, dest.top as f32, 1.0, 1.0, 1.0, 0.0, content.0 as f32, 0.0];
+                // This conversion reads plain UNORM texels at their centers. Area needs just one tap.
+                let values = [dest.left as f32, dest.top as f32, 1.0, 1.0, 1.0, 0.0, content.0 as f32, 1.0];
                 upload(c, &self.pass, &values);
             };
             self.program.draw(source, setup, &[(0, view, viewport(dest.left, dest.top, content))])?;
