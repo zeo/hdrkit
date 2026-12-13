@@ -232,7 +232,7 @@ cbuffer Resample : register(b0) {
     float2 scale;
     // the axis this pass filters, the other passes straight through
     float2 axis;
-    // source texels that hold content on each axis
+    // The active lane holds the content size. The spare lane holds the exact area tap count or 0.
     float2 limit;
 };
 
@@ -266,6 +266,7 @@ float4 resample(float4 position : SV_Position) : SV_Target {
     float r = radius(k);
     int2 across = int2(floor(s * (1 - axis)));
     int last = int(dot(limit, axis)) - 1;
+    float areaTaps = dot(limit, 1 - axis);
     // The sample centered at ceil(c+r)+0.5 is always outside the filter window.
     int first = int(floor(c - r));
     int stop = int(ceil(c + r));
@@ -283,10 +284,9 @@ float4 resample(float4 position : SV_Position) : SV_Target {
             weights += w;
         }
         return taps / weights;
-    } else if (FILTER == 1 && k >= 2 && k == floor(k)) {
-        // At an integer shrink ratio, the footprint covers exactly k whole texels.
+    } else if (FILTER == 1 && areaTaps > 0) {
         first = int(c - 0.5 * k);
-        stop = first + int(k);
+        stop = first + int(areaTaps);
     }
     float4 sum = 0;
     float total = 0;
@@ -357,22 +357,31 @@ impl Scaler {
             self.middle = Some((texture, view, between));
         }
         let (middle, middle_view, _) = self.middle.as_ref().expect("created");
-        let limit = [content.0 as f32, content.1 as f32];
-        let across = [content.0 as f32 / extent.0 as f32, 1.0, 1.0, 0.0];
-        let down = [1.0, content.1 as f32 / extent.1 as f32, 0.0, 1.0];
-        let bind = |c: &ID3D11DeviceContext, offset: [f32; 2], scale_axis: [f32; 4]| {
-            let values =
-                [offset[0], offset[1], scale_axis[0], scale_axis[1], scale_axis[2], scale_axis[3], limit[0], limit[1]];
-            upload(c, &self.pass, &values);
+        let taps = |scale: f32| {
+            if self.filter != Filter::Area || scale <= 1.0 {
+                return 0.0;
+            }
+            // Half-integral footprints alternate whole and half-texel starts. Skip the
+            // extra zero-weight tap only for finite inputs (0 * infinity is NaN).
+            let unorm = matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM);
+            match scale.fract() {
+                0.0 => scale,
+                0.5 if unorm => scale.ceil(),
+                _ => 0.0,
+            }
         };
-        self.program.draw(source, |c| bind(c, [0.0, 0.0], across), &[(0, middle_view, viewport(0, 0, between))])?;
+        let sx = content.0 as f32 / extent.0 as f32;
+        let sy = content.1 as f32 / extent.1 as f32;
+        let across = [0.0, 0.0, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
+        let down = [dest.left as f32, dest.top as f32, 1.0, sy, 0.0, 1.0, taps(sy), content.1 as f32];
+        self.program.draw(source, |c| upload(c, &self.pass, &across), &[(0, middle_view, viewport(0, 0, between))])?;
         let (output, view, target) = &self.output;
         let setup = |c: &ID3D11DeviceContext| unsafe {
             // A full viewport overwrites every pixel. Clear only when padding may remain.
             if dest != (RECT { left: 0, top: 0, right: target.0 as i32, bottom: target.1 as i32 }) {
                 c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
             }
-            bind(c, [dest.left as f32, dest.top as f32], down);
+            upload(c, &self.pass, &down);
         };
         self.program.draw(middle, setup, &[(0, view, viewport(dest.left, dest.top, extent))])?;
         Ok(output.clone())
@@ -418,8 +427,7 @@ impl Scaler {
                 if !fills {
                     c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
                 }
-                let values =
-                    [dest.left as f32, dest.top as f32, 1.0, 1.0, 1.0, 0.0, content.0 as f32, content.1 as f32];
+                let values = [dest.left as f32, dest.top as f32, 1.0, 1.0, 1.0, 0.0, content.0 as f32, 0.0];
                 upload(c, &self.pass, &values);
             };
             self.program.draw(source, setup, &[(0, view, viewport(dest.left, dest.top, content))])?;

@@ -449,6 +449,27 @@ fn resizing_reads_only_the_active_part_of_the_intermediate() {
 }
 
 #[test]
+fn area_respects_half_texel_coverage_on_both_axes() {
+    let gpu = warp();
+    // 3x5 -> 2x2: share the middle column and row equally across neighboring pixels.
+    let mut pixels = Vec::new();
+    for y in [0, 0, 180, 240, 240] {
+        for x in [0, 90, 240] {
+            let center = if x == 90 && y == 180 { 255 } else { 0 };
+            pixels.extend_from_slice(&[x, y, center, if x == 0 { 0 } else { 255 }]);
+        }
+    }
+    let full = RECT { left: 0, top: 0, right: 2, bottom: 2 };
+    let expected = [30, 36, 17, 85, 190, 36, 17, 255, 30, 228, 17, 85, 190, 228, 17, 255];
+    for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM] {
+        let source = upload(&gpu.0, (3, 5), format, &pixels);
+        let mut scaler = Scaler::new(&gpu.0, Filter::Area, (2, 2), format).unwrap();
+        let out = scaler.apply(&source, (3, 5), full).unwrap();
+        check_pixels(&gpu, &out, 8, &expected);
+    }
+}
+
+#[test]
 fn area_averages_one_white_column_in_four_to_a_flat_quarter() {
     let gpu = warp();
     let stripes: Vec<u8> = (0..64 * 16).flat_map(|i| if i % 4 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();
