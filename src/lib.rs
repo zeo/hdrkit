@@ -250,7 +250,7 @@ float2 chroma(float4 position : SV_Position, float2 uv : TEXCOORD) : SV_Target {
 const RESAMPLE: &str = r#"
 Texture2D<float4> frame : register(t0);
 cbuffer Resample : register(b0) {
-    // render target position of the output's top left corner
+    // Destination origin, or the first pixel center for a direct Area box.
     float2 offset;
     // source texels per output pixel on each axis
     float2 scale;
@@ -294,14 +294,31 @@ float4 averagePair(float4 a, float4 b) {
     return mean;
 }
 
+float4 weightedPair(float4 a, float4 b, float first, float step) {
+    precise float4 sum = mad(step - first, b, first * a);
+    return sum / step;
+}
+
 float4 resample(float4 position : SV_Position) : SV_Target {
     if (FILTER == 1 && limit.y < 0) {
-        // Each output covers exactly four active input texels.
-        // Match the horizontal pass's FP16 rounding before averaging vertically.
-        int3 p = int3(int2(position.xy - offset) * 2, 0);
-        float4 a = averagePair(frame.Load(p), frame.Load(p, int2(1, 0)));
-        float4 b = averagePair(frame.Load(p, int2(0, 1)), frame.Load(p, int2(1, 1)));
-        return averagePair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)));
+        // The offset includes half a pixel here. Sample from the left/top
+        // edge and round to FP16 between the horizontal and vertical pairs.
+        float2 edge = (position.xy - offset) * scale;
+        int3 p = int3(edge, 0);
+        float4 tl = frame.Load(p);
+        float4 tr = frame.Load(p, int2(1, 0));
+        float4 bl = frame.Load(p, int2(0, 1));
+        float4 br = frame.Load(p, int2(1, 1));
+        [branch] if (scale.x == 2) {
+            float4 a = averagePair(tl, tr);
+            float4 b = averagePair(bl, br);
+            return averagePair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)));
+        }
+        // At 3:2, adjacent outputs share half of the middle texel.
+        float2 first = 1 - frac(edge);
+        float4 a = weightedPair(tl, tr, first.x, scale.x);
+        float4 b = weightedPair(bl, br, first.x, scale.x);
+        return weightedPair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)), first.y, scale.y);
     }
     float2 s = (position.xy - offset) * scale;
     float c = dot(s, axis);
@@ -365,6 +382,21 @@ impl Filter {
     fn selects_center(self, input: u32, output: u32) -> bool {
         input == output
             || (self == Self::Bilinear && output > 0 && input.is_multiple_of(output) && input / output % 2 == 1)
+    }
+
+    // Each axis touches just two texels per output, with exact edge positions.
+    fn box_scale(self, source: (u32, u32), dest: (u32, u32)) -> Option<f32> {
+        if self != Self::Area {
+            return None;
+        }
+        let fits = |n, d| dest.1.checked_mul(n) == Some(source.1 * d) && dest.0.checked_mul(n) == Some(source.0 * d);
+        if fits(2, 1) {
+            Some(2.0)
+        } else if fits(3, 2) {
+            Some(1.5)
+        } else {
+            None
+        }
     }
 
     fn area_taps(self, scale: f32, format: DXGI_FORMAT) -> f32 {
@@ -436,11 +468,9 @@ impl Scaler {
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
         if source != &self.output.0 && dest.bottom > dest.top {
             let height = dest.bottom.abs_diff(dest.top);
-            let half = self.filter == Filter::Area
-                && height.checked_mul(2) == Some(content.1)
-                && dest.right.abs_diff(dest.left).checked_mul(2) == Some(content.0);
-            if (half || self.filter.selects_center(content.1, height))
-                && self.blit_single(source, &desc, content, dest, half)?
+            let scale = self.filter.box_scale(content, (dest.right.abs_diff(dest.left), height));
+            if (scale.is_some() || self.filter.selects_center(content.1, height))
+                && self.blit_single(source, &desc, content, dest, scale)?
             {
                 return Ok(self.output.0.clone());
             }
@@ -490,7 +520,7 @@ impl Scaler {
         src: &D3D11_TEXTURE2D_DESC,
         content: (u32, u32),
         dest: RECT,
-        half: bool,
+        box_scale: Option<f32>,
     ) -> Result<bool> {
         let width = dest.right.abs_diff(dest.left);
         if dest.left >= dest.right || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION {
@@ -502,7 +532,7 @@ impl Scaler {
         let dst = texture_desc(*size, self.format);
         let height = dest.bottom.abs_diff(dest.top);
         let resize = (width, height) != content;
-        if resize && !half {
+        if resize && box_scale.is_none() {
             // Direct FP16 output preserves horizontal rounding. For UNORM8
             // require exact centers on both axes: each byte survives the
             // usual FP16 round trip, but a filtered value may round differently.
@@ -528,15 +558,15 @@ impl Scaler {
         let whole = !resize && !clipped && fills && content == (src.Width, src.Height);
         if visible.left >= visible.right
             || visible.top >= visible.bottom
-            || !can_blit(src, &dst, whole || half, self.filter)
+            || !can_blit(src, &dst, whole || box_scale == Some(2.0), self.filter)
             || unsafe { source.GetDevice()? } != self.program.device
         {
             return Ok(false);
         }
         let between = (width.min(dst.Width.next_multiple_of(2)), content.1);
         if resize || src.Format != dst.Format {
-            let (sx, sy, taps) = if half {
-                (2.0, 2.0, -1.0)
+            let (sx, sy, taps) = if let Some(scale) = box_scale {
+                (scale, scale, -1.0)
             } else if resize {
                 let sx = content.0 as f32 / width as f32;
                 (sx, content.1 as f32 / height as f32, self.filter.area_taps(sx, src.Format))
@@ -549,7 +579,11 @@ impl Scaler {
                 }
                 // A draw clips to the target, but sampling still starts at the
                 // original destination offset. Area needs just one tap at 1:1.
-                let values = [dest.left as f32, dest.top as f32, sx, sy, 1.0, 0.0, content.0 as f32, taps];
+                let mut values = [dest.left as f32, dest.top as f32, sx, sy, 1.0, 0.0, content.0 as f32, taps];
+                if box_scale.is_some() {
+                    values[0] += 0.5;
+                    values[1] += 0.5;
+                }
                 upload(c, &self.pass, &values);
             };
             let dest_view = viewport(dest.left, dest.top, (width, height));
@@ -884,8 +918,9 @@ impl Pq {
     }
 }
 
-// FP16 inputs need either a whole-frame copy or the 2x2 Area shader.
-// Even a partial 1:1 kernel can affect signed zero or round small values.
+// FP16 inputs need either a whole-frame copy or exact Area halving.
+// A partial 1:1 kernel can affect signed zero, and at 3:2 even zero-weight
+// neighbors can propagate nonfinite samples.
 fn can_blit(src: &D3D11_TEXTURE2D_DESC, dst: &D3D11_TEXTURE2D_DESC, allow_fp16: bool, filter: Filter) -> bool {
     let unorm8 = |format| matches!(format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM);
     // These kernels give only the center tap weight at 1:1. Lanczos can give neighbors
