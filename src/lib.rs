@@ -340,21 +340,12 @@ impl Scaler {
         let desc = description(source);
         let size = (desc.Width, desc.Height);
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
-        // A full-size capture is already filtered. Keep the scaler-owned output (not a borrowed
-        // capture surface) but skip both draws, the clear and the FP16 intermediate.
         let output = &self.output.0;
-        if content == size
-            && dest == (RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 })
-            && source != output
-            && can_copy(&desc, &description(output))
-            && unsafe { source.GetDevice()? } == self.program.device
+        if source != output
+            && dest.right.checked_sub(dest.left) == Some(content.0 as i32)
+            && dest.bottom.checked_sub(dest.top) == Some(content.1 as i32)
+            && self.copy_unscaled(source, &desc, content, dest)?
         {
-            unsafe {
-                let lock: ID3D11Multithread = self.program.context.cast()?;
-                lock.Enter();
-                self.program.context.CopyResource(output, source);
-                lock.Leave();
-            }
             return Ok(output.clone());
         }
         let extent = ((dest.right - dest.left).max(1) as u32, (dest.bottom - dest.top).max(1) as u32);
@@ -381,6 +372,47 @@ impl Scaler {
         };
         self.program.draw(middle, clear, &[(0, view, viewport(dest.left, dest.top, extent))])?;
         Ok(output.clone())
+    }
+
+    // A window can occupy just the top-left part of a larger frame-pool texture. Copy its
+    // content without filtering the unused right/bottom edges or allocating an FP16 pass.
+    fn copy_unscaled(
+        &self,
+        source: &ID3D11Texture2D,
+        src: &D3D11_TEXTURE2D_DESC,
+        content: (u32, u32),
+        dest: RECT,
+    ) -> Result<bool> {
+        let (output, view) = &self.output;
+        let dst = description(output);
+        let fills = content == (dst.Width, dst.Height);
+        let whole = fills && content == (src.Width, src.Height);
+        // Out-of-bounds copies aren't clipped like draws. Leave those to the shader.
+        if dest.left < 0
+            || dest.top < 0
+            || dest.right > dst.Width as i32
+            || dest.bottom > dst.Height as i32
+            || !can_copy(src, &dst, whole)
+            || unsafe { source.GetDevice()? } != self.program.device
+        {
+            return Ok(false);
+        }
+        let c = &self.program.context;
+        unsafe {
+            let lock: ID3D11Multithread = c.cast()?;
+            lock.Enter();
+            if whole {
+                c.CopyResource(output, source);
+            } else {
+                if !fills {
+                    c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
+                }
+                let region = D3D11_BOX { right: content.0, bottom: content.1, back: 1, ..Default::default() };
+                c.CopySubresourceRegion(output, 0, dest.left as u32, dest.top as u32, 0, source, 0, Some(&region));
+            }
+            lock.Leave();
+        }
+        Ok(true)
     }
 }
 
@@ -587,13 +619,12 @@ impl Pq {
     }
 }
 
-// Only the capture formats whose 1:1 shader path is an identity. Leave conversions,
-// array views, mip chains and input validation to the existing draw path.
-fn can_copy(src: &D3D11_TEXTURE2D_DESC, dst: &D3D11_TEXTURE2D_DESC) -> bool {
-    matches!(src.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT)
+// Keep partial FP16 captures on the shader path: even a 1:1 kernel can affect signed zero
+// or round small values. Conversions, array views and mip chains also stay on that path.
+fn can_copy(src: &D3D11_TEXTURE2D_DESC, dst: &D3D11_TEXTURE2D_DESC, whole: bool) -> bool {
+    (matches!(src.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM)
+        || (whole && src.Format == DXGI_FORMAT_R16G16B16A16_FLOAT))
         && src.Format == dst.Format
-        && src.Width == dst.Width
-        && src.Height == dst.Height
         && src.ArraySize == dst.ArraySize
         && src.MipLevels == dst.MipLevels
         && src.SampleDesc == dst.SampleDesc

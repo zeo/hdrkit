@@ -222,6 +222,47 @@ fn identity_reuses_the_output_without_overwriting_inputs_or_skipping_letterbox()
 }
 
 #[test]
+fn unscaled_window_crops_padding_and_clears_the_previous_frame() {
+    let gpu = warp();
+    let pixels: Vec<u8> = (0..35).flat_map(|i| [i, 255 - i, i * 2, i * 7]).collect();
+    for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM] {
+        let source = upload(&gpu.0, (7, 5), format, &pixels);
+        let mut scaler = Scaler::new(&gpu.0, Filter::Lanczos, (5, 3), format).unwrap();
+        let full = RECT { left: 0, top: 0, right: 5, bottom: 3 };
+        let output = scaler.apply(&source, (5, 3), full).unwrap();
+        let expected = [&pixels[..20], &pixels[28..48], &pixels[56..76]].concat();
+        check_pixels(&gpu, &output, 20, &expected);
+
+        let inset = RECT { left: 2, top: 1, right: 5, bottom: 3 };
+        assert_eq!(output, scaler.apply(&source, (3, 2), inset).unwrap());
+        let mut expected = [0, 0, 0, 255].repeat(15);
+        expected[28..40].copy_from_slice(&pixels[..12]);
+        expected[48..60].copy_from_slice(&pixels[28..40]);
+        check_pixels(&gpu, &output, 20, &expected);
+        check_pixels(&gpu, &source, 28, &pixels);
+    }
+}
+
+#[test]
+fn unscaled_window_clips_at_the_target_and_can_read_the_previous_output() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let pixels: Vec<u8> = (0..8).flat_map(|i| [i, i, i, 255]).collect();
+    let source = upload(&gpu.0, (4, 2), format, &pixels);
+    let mut scaler = Scaler::new(&gpu.0, Filter::Area, (3, 2), format).unwrap();
+    let shifted = RECT { left: -1, top: 0, right: 3, bottom: 2 };
+    let output = scaler.apply(&source, (4, 2), shifted).unwrap();
+    check_pixels(&gpu, &output, 12, &[&pixels[4..16], &pixels[20..32]].concat());
+    // Copying within one subresource is invalid. The first draw must save the old pixels
+    // before the second pass clears the destination.
+    let inset = RECT { left: 1, top: 1, right: 3, bottom: 2 };
+    let next = scaler.apply(&output, (2, 1), inset).unwrap();
+    let mut expected = [0, 0, 0, 255].repeat(6);
+    expected[16..].copy_from_slice(&pixels[4..12]);
+    check_pixels(&gpu, &next, 12, &expected);
+}
+
+#[test]
 fn one_to_one_rejects_a_source_from_another_device() {
     let (device, _) = warp();
     let (other, _) = warp();
