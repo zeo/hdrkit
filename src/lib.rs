@@ -320,6 +320,7 @@ impl Filter {
 /// Resamples the content of a frame into a rect of a fixed size target, black around it.
 /// Resizing uses two separable passes through an intermediate texture.
 pub struct Scaler {
+    filter: Filter,
     program: Program,
     pass: ID3D11Buffer,
     output: (ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32)),
@@ -331,7 +332,7 @@ impl Scaler {
         let program = Program::new(device, RESAMPLE, &[s!("resample")], &[(s!("FILTER"), filter as u8 as f32)])?;
         let texture = texture(device, size, format)?;
         let view = view(device, &texture, format)?;
-        Ok(Self { program, pass: constants(device, 32)?, output: (texture, view, size), middle: None })
+        Ok(Self { filter, program, pass: constants(device, 32)?, output: (texture, view, size), middle: None })
     }
 
     /// Scales the `content` region of `source` into `dest` of the output and returns the output,
@@ -402,7 +403,7 @@ impl Scaler {
         if visible.left >= visible.right
             || visible.top >= visible.bottom
             || (clipped && src.Format != dst.Format)
-            || !can_blit(src, &dst, whole)
+            || !can_blit(src, &dst, whole, self.filter)
             // A crop needs no scratch, but use the resize path to retire an oversized one.
             || (src.Format != dst.Format && self.middle.as_ref().is_some_and(|m| !middle_fits(m.2, content)))
             || (clipped && self.middle.as_ref().is_some_and(|m| middle_oversized(m.2, content)))
@@ -411,8 +412,8 @@ impl Scaler {
             return Ok(false);
         }
         if src.Format != dst.Format {
-            // At 1:1, the shader can convert BGRA8 and RGBA8 directly. The texture and
-            // render-target views handle channel order; no FP16 intermediate is needed.
+            // At 1:1 the first pass can write the target directly. The views handle
+            // channel order and, for an FP16 output, the same rounding as the intermediate.
             let setup = |c: &ID3D11DeviceContext| unsafe {
                 if !fills {
                     c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
@@ -684,9 +685,13 @@ impl Pq {
 
 // Keep partial FP16 captures on the shader path: even a 1:1 kernel can affect signed zero
 // or round small values. Other conversions, arrays and mip chains still need both passes.
-fn can_blit(src: &D3D11_TEXTURE2D_DESC, dst: &D3D11_TEXTURE2D_DESC, whole: bool) -> bool {
+fn can_blit(src: &D3D11_TEXTURE2D_DESC, dst: &D3D11_TEXTURE2D_DESC, whole: bool, filter: Filter) -> bool {
     let unorm8 = |format| matches!(format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM);
-    (unorm8(src.Format) && unorm8(dst.Format)
+    // These kernels give only the center tap weight at 1:1. Lanczos can give neighbors
+    // tiny nonzero weights, visible at FP16 precision, so keep its second pass.
+    let expand = dst.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        && matches!(filter, Filter::Bilinear | Filter::Area | Filter::Bicubic);
+    (unorm8(src.Format) && (unorm8(dst.Format) || expand)
         || (whole && src.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && src.Format == dst.Format))
         && src.ArraySize == dst.ArraySize
         && src.MipLevels == dst.MipLevels
@@ -838,7 +843,10 @@ mod tests {
             ..Default::default()
         };
         let dst = D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_B8G8R8A8_UNORM, ..src };
-        assert!(can_blit(&src, &dst, false));
+        assert!(can_blit(&src, &dst, false, Filter::Lanczos));
+        let fp = D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..src };
+        assert!(can_blit(&src, &fp, false, Filter::Area));
+        assert!(!can_blit(&src, &fp, true, Filter::Lanczos));
         for other in [
             D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, ..src },
             D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_R8G8B8A8_SNORM, ..src },
@@ -848,7 +856,7 @@ mod tests {
             D3D11_TEXTURE2D_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..src },
             D3D11_TEXTURE2D_DESC { BindFlags: 0, ..src },
         ] {
-            assert!(!can_blit(&other, &dst, true));
+            assert!(!can_blit(&other, &dst, true, Filter::Area));
         }
     }
 
