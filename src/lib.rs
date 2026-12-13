@@ -416,7 +416,8 @@ impl Scaler {
         let sy = content.1 as f32 / extent.1 as f32;
         let across = [shift as f32, 0.0, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
         let down = [(dest.left - shift) as f32, dest.top as f32, 1.0, sy, 0.0, 1.0, taps(sy), content.1 as f32];
-        self.program.draw(source, |c| upload(c, &self.pass, &across), &[(0, middle_view, viewport(0, 0, between))])?;
+        let visible = horizontal_viewport(between, dest, target.1);
+        self.program.draw(source, |c| upload(c, &self.pass, &across), &[(0, middle_view, visible)])?;
         let setup = |c: &ID3D11DeviceContext| unsafe {
             // A clipped cover viewport still writes every pixel. Keep clearing for
             // padding, empty rectangles and extents outside normal texture bounds.
@@ -517,6 +518,27 @@ impl Scaler {
         }
         Ok(true)
     }
+}
+
+// Only draw rows that the vertical filter can read. Keep their absolute positions
+// so panning changes neither the allocation nor either pass's sample coordinates.
+fn horizontal_viewport(size: (u32, u32), dest: RECT, target_height: u32) -> D3D11_VIEWPORT {
+    let target = target_height as i32;
+    let height = dest.bottom.abs_diff(dest.top);
+    if (dest.top >= 0 && dest.bottom <= target)
+        || dest.top >= target
+        || dest.bottom <= 0
+        || dest.top >= dest.bottom
+        || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+    {
+        return viewport(0, 0, size);
+    }
+    // Lanczos is widest: three output pixels when shrinking or three source
+    // texels when growing. Keep both margins plus a texel for float rounding.
+    let skip = |pixels: u32| (pixels.saturating_sub(3) * size.1 / height).saturating_sub(4);
+    let first = skip(dest.top.min(0).unsigned_abs());
+    let last = skip((dest.bottom - target).max(0) as u32);
+    viewport(0, first as i32, (size.0, size.1 - first - last))
 }
 
 // Both passes use only the active viewport, including the vertical shader's explicit

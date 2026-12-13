@@ -550,6 +550,33 @@ fn an_overwide_resize_matches_the_visible_columns_of_the_full_image() {
 }
 
 #[test]
+fn a_vertical_crop_matches_the_filter_edges_of_the_full_image() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let dest = RECT { left: 0, top: 0, right: 7, bottom: 49 };
+    for filter in [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos] {
+        let mut full = Scaler::new(&gpu.0, filter, (7, 49), format).unwrap();
+        let mut crop = Scaler::new(&gpu.0, filter, (7, 7), format).unwrap();
+        // Alternate both the visible rows and the frame, so stale filter taps cannot match.
+        for top in [-21, -42, 0, -20] {
+            let pixels: Vec<u8> = (0..11 * 93)
+                .flat_map(|i| [(i + top) as u8, (i * 37 - top) as u8, (i * 89) as u8, (i * 11) as u8])
+                .collect();
+            let source = upload(&gpu.0, (11, 93), DXGI_FORMAT_B8G8R8A8_UNORM, &pixels);
+            let (image, pitch) = read(&gpu, &full.apply(&source, (11, 93), dest).unwrap());
+            let frame = crop.apply(&source, (11, 93), RECT { top, bottom: top + 49, ..dest }).unwrap();
+            let expected: Vec<_> = image
+                .chunks_exact(pitch)
+                .skip((-top) as usize)
+                .take(7)
+                .flat_map(|row| row[..7 * 8].iter().copied())
+                .collect();
+            check_pixels(&gpu, &frame, 7 * 8, &expected);
+        }
+    }
+}
+
+#[test]
 fn resizing_reads_only_the_active_part_of_the_intermediate() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;
