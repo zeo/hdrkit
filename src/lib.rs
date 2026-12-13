@@ -539,6 +539,7 @@ pub struct Pq {
     program: Program,
     sampler: ID3D11SamplerState,
     crop: ID3D11Buffer,
+    output: (u32, u32),
     targets: Vec<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11RenderTargetView)>,
     next: usize,
 }
@@ -582,6 +583,7 @@ impl Pq {
                 program,
                 sampler: sampler.ok_or(Error::from(E_FAIL))?,
                 crop: constants(device, 16)?,
+                output,
                 targets,
                 next: 0,
             })
@@ -610,10 +612,13 @@ impl Pq {
             viewport(corner.0, corner.1, (extent.0 as u32, extent.1 as u32))
         };
         let setup = |c: &ID3D11DeviceContext| unsafe {
-            let black = 64.0 * 64.0 / 65535.0;
-            let neutral = 512.0 * 64.0 / 65535.0;
-            c.ClearRenderTargetView(luma, &[black, 0.0, 0.0, 0.0]);
-            c.ClearRenderTargetView(chroma, &[neutral, neutral, 0.0, 0.0]);
+            // The two draws cover every luma and chroma sample at full size.
+            if dest != (RECT { left: 0, top: 0, right: self.output.0 as i32, bottom: self.output.1 as i32 }) {
+                let black = 64.0 * 64.0 / 65535.0;
+                let neutral = 512.0 * 64.0 / 65535.0;
+                c.ClearRenderTargetView(luma, &[black, 0.0, 0.0, 0.0]);
+                c.ClearRenderTargetView(chroma, &[neutral, neutral, 0.0, 0.0]);
+            }
             upload(c, &self.crop, &crop);
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
         };

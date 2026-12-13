@@ -166,6 +166,30 @@ fn pq_places_srgb_white_at_the_given_nits() {
     assert!(luma.abs_diff(pq_code(203.0)) <= 1, "luma {luma}");
 }
 
+#[test]
+fn pq_clears_letterbox_bars_when_a_full_target_is_reused() {
+    let gpu = warp();
+    let mut pq = Pq::new(&gpu.0, (8, 4), 2).unwrap();
+    let full = RECT { left: 0, top: 0, right: 8, bottom: 4 };
+    let red = upload(&gpu.0, (2, 2), DXGI_FORMAT_R8G8B8A8_UNORM, &[255, 0, 0, 255].repeat(4));
+    let first = pq.convert(&red, (2, 2), full, Some(203.0)).unwrap();
+    let second = pq.convert(&red, (2, 2), full, Some(203.0)).unwrap();
+    assert_ne!(first, second);
+    let inset = RECT { left: 2, top: 0, right: 6, bottom: 4 };
+    let target = pq.convert(&red, (2, 2), inset, Some(203.0)).unwrap();
+    assert_eq!(target, first);
+    let (p010, pitch) = read(&gpu, &target);
+    // Both channels of each chroma pair in the bars must be neutral, not stale red.
+    for row in 0..6 {
+        let blank = if row < 4 { 64 << 6 } else { 512 << 6 };
+        for x in 0..8 {
+            let at = row * pitch + x * 2;
+            let sample = u16::from_le_bytes([p010[at], p010[at + 1]]);
+            assert_eq!(sample == blank, !(2..6).contains(&x), "row {row}, sample {x}");
+        }
+    }
+}
+
 // Compare just the live bytes, not any padding in the mapped rows.
 fn check_pixels(gpu: &(ID3D11Device, ID3D11DeviceContext), texture: &ID3D11Texture2D, row: usize, expected: &[u8]) {
     let (actual, pitch) = read(gpu, texture);
