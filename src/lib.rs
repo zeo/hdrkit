@@ -256,7 +256,8 @@ cbuffer Resample : register(b0) {
     float2 scale;
     // the axis this pass filters, the other passes straight through
     float2 axis;
-    // The active lane holds the content size. The spare lane holds the exact area tap count or 0.
+    // Content length on this axis, then the exact area tap count:
+    // 0 for a general filter or -1 for a 2x2 area box.
     float2 limit;
 };
 
@@ -283,14 +284,22 @@ float weight(float d, float k) {
 }
 
 float4 resample(float4 position : SV_Position) : SV_Target {
+    if (FILTER == 1 && limit.y < 0) {
+        // Each output covers exactly four active UNORM8 input texels.
+        // Match the horizontal pass's FP16 rounding before averaging vertically.
+        int3 p = int3(int2(position.xy - offset) * 2, 0);
+        float4 a = frame.Load(p) + frame.Load(p, int2(1, 0));
+        float4 b = frame.Load(p, int2(0, 1)) + frame.Load(p, int2(1, 1));
+        return (f16tof32(f32tof16(a * 0.5)) + f16tof32(f32tof16(b * 0.5))) * 0.5;
+    }
     float2 s = (position.xy - offset) * scale;
     float c = dot(s, axis);
     // a kernel never gets narrower than a source texel, so upscaling stays smooth
     float k = max(dot(scale, axis), 1);
     float r = radius(k);
     int2 across = int2(floor(s * (1 - axis)));
-    int last = int(dot(limit, axis)) - 1;
-    float areaTaps = dot(limit, 1 - axis);
+    int last = int(limit.x) - 1;
+    float areaTaps = limit.y;
     // The sample centered at ceil(c+r)+0.5 is always outside the filter window.
     int first = int(floor(c - r));
     int stop = int(ceil(c + r));
@@ -414,12 +423,16 @@ impl Scaler {
         let desc = description(source);
         let size = (desc.Width, desc.Height);
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
-        if source != &self.output.0
-            && dest.bottom > dest.top
-            && self.filter.selects_center(content.1, dest.bottom.abs_diff(dest.top))
-            && self.blit_single(source, &desc, content, dest)?
-        {
-            return Ok(self.output.0.clone());
+        if source != &self.output.0 && dest.bottom > dest.top {
+            let height = dest.bottom.abs_diff(dest.top);
+            let half = self.filter == Filter::Area
+                && height.checked_mul(2) == Some(content.1)
+                && dest.right.abs_diff(dest.left).checked_mul(2) == Some(content.0);
+            if (half || self.filter.selects_center(content.1, height))
+                && self.blit_single(source, &desc, content, dest, half)?
+            {
+                return Ok(self.output.0.clone());
+            }
         }
         let (output, target_view, target) = &self.output;
         let extent = ((dest.right - dest.left).max(1) as u32, (dest.bottom - dest.top).max(1) as u32);
@@ -446,7 +459,7 @@ impl Scaler {
         let sx = content.0 as f32 / extent.0 as f32;
         let sy = content.1 as f32 / extent.1 as f32;
         let across = [shift as f32, 0.0, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
-        let down = [(dest.left - shift) as f32, dest.top as f32, 1.0, sy, 0.0, 1.0, taps(sy), content.1 as f32];
+        let down = [(dest.left - shift) as f32, dest.top as f32, 1.0, sy, 0.0, 1.0, content.1 as f32, taps(sy)];
         let visible = horizontal_viewport(between, dest, target.1);
         self.program.draw(source, |c| upload(c, &self.pass, &across), &[(0, middle_view, visible)])?;
         let setup = |c: &ID3D11DeviceContext| unsafe {
@@ -459,14 +472,14 @@ impl Scaler {
         Ok(output.clone())
     }
 
-    // When each output row selects one source row, the horizontal shader
-    // can address it directly without an intermediate texture.
+    // Handle a single source row or an exact 2x2 UNORM box without an intermediate.
     fn blit_single(
         &mut self,
         source: &ID3D11Texture2D,
         src: &D3D11_TEXTURE2D_DESC,
         content: (u32, u32),
         dest: RECT,
+        half: bool,
     ) -> Result<bool> {
         let width = dest.right.abs_diff(dest.left);
         if dest.left >= dest.right || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION {
@@ -478,7 +491,7 @@ impl Scaler {
         let dst = texture_desc(*size, self.format);
         let height = dest.bottom.abs_diff(dest.top);
         let resize = (width, height) != content;
-        if resize {
+        if resize && !half {
             // Direct FP16 output preserves horizontal rounding. For UNORM8
             // require exact centers on both axes: each byte survives the
             // usual FP16 round trip, but a filtered value may round differently.
@@ -511,7 +524,9 @@ impl Scaler {
         }
         let between = (width.min(dst.Width.next_multiple_of(2)), content.1);
         if resize || src.Format != dst.Format {
-            let (sx, sy, taps) = if resize {
+            let (sx, sy, taps) = if half {
+                (2.0, 2.0, -1.0)
+            } else if resize {
                 let sx = content.0 as f32 / width as f32;
                 (sx, content.1 as f32 / height as f32, self.filter.area_taps(sx, src.Format))
             } else {

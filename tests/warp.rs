@@ -293,7 +293,11 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
         (Filter::Area, bgra, (6, 6), small, 2),
         (Filter::Bicubic, fp16, (8, 4), inset, 2),
         (Filter::Area, rgba, (8, 4), inset, 2),
-        (Filter::Area, bgra, (8, 8), inset, 2),
+        (Filter::Area, bgra, (8, 8), inset, 1),
+        (Filter::Area, rgba, (8, 8), inset, 1),
+        (Filter::Area, fp16, (8, 8), inset, 1),
+        (Filter::Area, bgra, (7, 8), inset, 2),
+        (Filter::Area, fp16, (8, 7), inset, 2),
     ] {
         let mut scaler = Scaler::new(device, filter, (8, 8), format).unwrap();
         assert_eq!(draws(&mut scaler, content, dest), triangles, "{filter:?} {format:?} {content:?} {dest:?}");
@@ -664,6 +668,33 @@ fn resizing_reads_only_the_active_part_of_the_intermediate() {
         check_pixels(&gpu, &output, 40, &expected);
         assert_eq!(output, scaler.apply(&large, (13, 12), full).unwrap());
         check_pixels(&gpu, &output, 40, &red.repeat(80));
+    }
+}
+
+#[test]
+fn area_halving_preserves_horizontal_fp16_rounding() {
+    let gpu = warp();
+    let bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let pixels: Vec<_> =
+        (0..17 * 11u8).flat_map(|i| [i.wrapping_mul(13), 255 - i, i.wrapping_mul(i), i.wrapping_mul(7)]).collect();
+    // Duplicate each row: a four-row shrink forces the original two passes
+    // but averages the same two horizontal FP16 results.
+    let doubled: Vec<_> = pixels.chunks(17 * 4).flat_map(|row| row.iter().chain(row)).copied().collect();
+    for (from, to) in [(bgra, bgra), (rgba, bgra), (bgra, rgba), (rgba, fp)] {
+        let row_bytes = 10 * if to == fp { 8 } else { 4 };
+        let src = upload(&gpu.0, (17, 11), from, &pixels);
+        let tall = upload(&gpu.0, (17, 22), from, &doubled);
+        let mut scaler = Scaler::new(&gpu.0, Filter::Area, (10, 7), to).unwrap();
+        for (left, top) in [(1, 1), (-2, -1)] {
+            let dest = RECT { left, top, right: left + 8, bottom: top + 5 };
+            let reference = scaler.apply(&tall, (16, 20), dest).unwrap();
+            let (bytes, pitch) = read(&gpu, &reference);
+            let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..row_bytes]).copied().collect();
+            let output = scaler.apply(&src, (16, 10), dest).unwrap();
+            check_pixels(&gpu, &output, row_bytes, &expected);
+        }
     }
 }
 
