@@ -431,15 +431,7 @@ impl Scaler {
         let visible = horizontal_viewport(between, dest, target.1);
         self.program.draw(source, |c| upload(c, &self.pass, &across), &[(0, middle_view, visible)])?;
         let setup = |c: &ID3D11DeviceContext| unsafe {
-            // A clipped cover viewport still writes every pixel. Keep clearing for
-            // padding, empty rectangles and extents outside normal texture bounds.
-            let covers = dest.left <= 0
-                && dest.top <= 0
-                && dest.right >= target.0 as i32
-                && dest.bottom >= target.1 as i32
-                && dest.right.abs_diff(dest.left) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
-                && dest.bottom.abs_diff(dest.top) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
-            if !covers {
+            if !covers_target(dest, *target) {
                 c.ClearRenderTargetView(target_view, &[0.0, 0.0, 0.0, 1.0]);
             }
             upload(c, &self.pass, &down);
@@ -805,8 +797,9 @@ impl Pq {
             viewport(corner.0, corner.1, (extent.0 as u32, extent.1 as u32))
         };
         let setup = |c: &ID3D11DeviceContext| unsafe {
-            // The two draws cover every luma and chroma sample at full size.
-            if dest != (RECT { left: 0, top: 0, right: self.output.0 as i32, bottom: self.output.1 as i32 }) {
+            // The target is even. Halving a nonpositive origin rounds toward
+            // zero, so a covering luma viewport also covers the chroma plane.
+            if !covers_target(dest, self.output) {
                 let black = 64.0 * 64.0 / 65535.0;
                 let neutral = 512.0 * 64.0 / 65535.0;
                 c.ClearRenderTargetView(luma, &[black, 0.0, 0.0, 0.0]);
@@ -845,6 +838,17 @@ fn description(texture: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
 fn size(texture: &ID3D11Texture2D) -> (u32, u32) {
     let desc = description(texture);
     (desc.Width, desc.Height)
+}
+
+// A clipped viewport can still write every pixel. Keep clearing for padding,
+// empty rectangles and extents outside normal texture bounds.
+fn covers_target(dest: RECT, target: (u32, u32)) -> bool {
+    dest.left <= 0
+        && dest.top <= 0
+        && dest.right >= target.0 as i32
+        && dest.bottom >= target.1 as i32
+        && dest.right.abs_diff(dest.left) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+        && dest.bottom.abs_diff(dest.top) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
 }
 
 fn viewport(left: i32, top: i32, size: (u32, u32)) -> D3D11_VIEWPORT {
@@ -962,6 +966,20 @@ mod tests {
         let area = Bytecode::new(RESAMPLE, &[s!("resample")], &[(s!("FILTER"), Filter::Area as u8 as f32)]).unwrap();
         assert_eq!(tone.vertex.as_ptr(), area.vertex.as_ptr());
         assert_ne!(tone.pixels[0], area.pixels[0]);
+    }
+
+    #[test]
+    fn only_a_bounded_viewport_reaching_every_edge_can_skip_the_clear() {
+        let covers = |dest| covers_target(dest, (8, 4));
+        let crop = RECT { left: -2, top: -4, right: 12, bottom: 8 };
+        assert!(covers(crop));
+        assert!(covers(RECT { left: 0, top: 0, right: 8, bottom: 4 }));
+        assert!(!covers(RECT { left: 1, ..crop }));
+        assert!(!covers(RECT { top: 1, ..crop }));
+        assert!(!covers(RECT { right: 7, ..crop }));
+        assert!(!covers(RECT { bottom: 3, ..crop }));
+        assert!(!covers(RECT { left: i32::MIN, ..crop }));
+        assert!(!covers(RECT { bottom: 16_384, ..crop }));
     }
 
     #[test]

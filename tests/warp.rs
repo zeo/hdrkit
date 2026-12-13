@@ -173,8 +173,12 @@ fn pq_clears_letterbox_bars_when_a_full_target_is_reused() {
     let full = RECT { left: 0, top: 0, right: 8, bottom: 4 };
     let red = upload(&gpu.0, (2, 2), DXGI_FORMAT_R8G8B8A8_UNORM, &[255, 0, 0, 255].repeat(4));
     let first = pq.convert(&red, (2, 2), full, Some(203.0)).unwrap();
-    let second = pq.convert(&red, (2, 2), full, Some(203.0)).unwrap();
+    let cover = RECT { left: -2, top: -4, right: 12, bottom: 8 };
+    let second = pq.convert(&red, (2, 2), cover, Some(203.0)).unwrap();
     assert_ne!(first, second);
+    let (bytes, pitch) = read(&gpu, &first);
+    let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..16]).copied().collect();
+    check_pixels(&gpu, &second, 16, &expected);
     let inset = RECT { left: 2, top: 0, right: 6, bottom: 4 };
     let target = pq.convert(&red, (2, 2), inset, Some(203.0)).unwrap();
     assert_eq!(target, first);
