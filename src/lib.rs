@@ -340,6 +340,13 @@ impl Filter {
             .find(|f| format!("{f:?}").eq_ignore_ascii_case(name))
     }
 
+    // With an odd integer step, (pixel + 0.5) * step is a texel center.
+    // Bilinear then selects that texel; the wider kernels still blend.
+    fn selects_center(self, input: u32, output: u32) -> bool {
+        input == output
+            || (self == Self::Bilinear && output > 0 && input.is_multiple_of(output) && input / output % 2 == 1)
+    }
+
     fn area_taps(self, scale: f32, format: DXGI_FORMAT) -> f32 {
         if self != Filter::Area || scale <= 1.0 {
             return 0.0;
@@ -408,8 +415,9 @@ impl Scaler {
         let size = (desc.Width, desc.Height);
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
         if source != &self.output.0
-            && dest.bottom.checked_sub(dest.top) == Some(content.1 as i32)
-            && self.blit_horizontal(source, &desc, content, dest)?
+            && dest.bottom > dest.top
+            && self.filter.selects_center(content.1, dest.bottom.abs_diff(dest.top))
+            && self.blit_single(source, &desc, content, dest)?
         {
             return Ok(self.output.0.clone());
         }
@@ -451,8 +459,9 @@ impl Scaler {
         Ok(output.clone())
     }
 
-    // With no vertical resize, copies and some conversions don't need an intermediate.
-    fn blit_horizontal(
+    // When each output row selects one source row, the horizontal shader
+    // can address it directly without an intermediate texture.
+    fn blit_single(
         &mut self,
         source: &ID3D11Texture2D,
         src: &D3D11_TEXTURE2D_DESC,
@@ -467,16 +476,20 @@ impl Scaler {
         // The output's creation parameters never change. Only the caller's
         // frame needs a per-call descriptor query.
         let dst = texture_desc(*size, self.format);
-        let resize = width != content.0;
-        // A horizontal filter normally rounds to FP16 before the vertical pass.
-        // Direct FP16 output keeps that rounding. Negative-lobe kernels may
-        // change signed zero or mix neighbors even in the 1:1 vertical pass.
-        if resize
-            && (dst.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
-                || src.Format == dst.Format
-                || !matches!(self.filter, Filter::Area | Filter::Bilinear))
-        {
-            return Ok(false);
+        let height = dest.bottom.abs_diff(dest.top);
+        let resize = (width, height) != content;
+        if resize {
+            // Direct FP16 output preserves horizontal rounding. For UNORM8
+            // require exact centers on both axes: each byte survives the
+            // usual FP16 round trip, but a filtered value may round differently.
+            let exact = if dst.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                src.Format != dst.Format && matches!(self.filter, Filter::Area | Filter::Bilinear)
+            } else {
+                self.filter.selects_center(content.0, width)
+            };
+            if !exact {
+                return Ok(false);
+            }
         }
         // A draw clips automatically. A copy needs the intersection in both coordinate spaces.
         let target = RECT { left: 0, top: 0, right: dst.Width as i32, bottom: dst.Height as i32 };
@@ -488,7 +501,7 @@ impl Scaler {
         };
         let clipped = visible != dest;
         let fills = visible == target;
-        let whole = !clipped && fills && content == (src.Width, src.Height);
+        let whole = !resize && !clipped && fills && content == (src.Width, src.Height);
         if visible.left >= visible.right
             || visible.top >= visible.bottom
             || !can_blit(src, &dst, whole, self.filter)
@@ -497,12 +510,12 @@ impl Scaler {
             return Ok(false);
         }
         let between = (width.min(dst.Width.next_multiple_of(2)), content.1);
-        if src.Format != dst.Format {
-            let (scale, taps) = if resize {
-                let scale = content.0 as f32 / width as f32;
-                (scale, self.filter.area_taps(scale, src.Format))
+        if resize || src.Format != dst.Format {
+            let (sx, sy, taps) = if resize {
+                let sx = content.0 as f32 / width as f32;
+                (sx, content.1 as f32 / height as f32, self.filter.area_taps(sx, src.Format))
             } else {
-                (1.0, 1.0)
+                (1.0, 1.0, 1.0)
             };
             let setup = |c: &ID3D11DeviceContext| unsafe {
                 if !fills {
@@ -510,10 +523,10 @@ impl Scaler {
                 }
                 // A draw clips to the target, but sampling still starts at the
                 // original destination offset. Area needs just one tap at 1:1.
-                let values = [dest.left as f32, dest.top as f32, scale, 1.0, 1.0, 0.0, content.0 as f32, taps];
+                let values = [dest.left as f32, dest.top as f32, sx, sy, 1.0, 0.0, content.0 as f32, taps];
                 upload(c, &self.pass, &values);
             };
-            let dest_view = viewport(dest.left, dest.top, (width, content.1));
+            let dest_view = viewport(dest.left, dest.top, (width, height));
             self.program.draw(source, setup, &[(0, view, dest_view)])?;
             // Don't allocate a replacement just to convert this frame.
             if (resize || clipped || self.capacity != (0, 0)) && !middle_fits(self.capacity, between) {

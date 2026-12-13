@@ -241,6 +241,7 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
     let full = RECT { left: 0, top: 0, right: 8, bottom: 8 };
     let inset = RECT { left: 2, top: 2, right: 6, bottom: 6 };
     let crop = RECT { left: -2, top: 0, right: 6, bottom: 8 };
+    let small = RECT { left: 2, top: 2, right: 4, bottom: 4 };
     let mut query = None;
     let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_PIPELINE_STATISTICS, MiscFlags: 0 };
     unsafe { device.CreateQuery(&desc, Some(&mut query)).unwrap() };
@@ -284,6 +285,12 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
         (Filter::Lanczos, fp16, (8, 8), full, 2),
         (Filter::Area, fp16, (4, 8), full, 1),
         (Filter::Bilinear, fp16, (8, 4), inset, 1),
+        (Filter::Bilinear, bgra, (6, 6), small, 1),
+        (Filter::Bilinear, rgba, (6, 2), small, 1),
+        (Filter::Bilinear, fp16, (5, 6), small, 1),
+        (Filter::Bilinear, bgra, (5, 6), small, 2),
+        (Filter::Bilinear, fp16, (6, 4), small, 2),
+        (Filter::Area, bgra, (6, 6), small, 2),
         (Filter::Bicubic, fp16, (8, 4), inset, 2),
         (Filter::Area, rgba, (8, 4), inset, 2),
         (Filter::Area, bgra, (8, 8), inset, 2),
@@ -425,6 +432,9 @@ fn horizontal_unorm_to_fp16_matches_two_pass_filtering() {
     let row: Vec<_> = (0..17_u8).flat_map(|x| [x * 11, x * 3, 255 - x, x * 13]).collect();
     let src = upload(&gpu.0, (17, 1), format, &row);
     let taller = upload(&gpu.0, (17, 2), format, &row.repeat(2));
+    let mut stripes = vec![255; 17 * 3 * 4];
+    stripes[17 * 4..17 * 8].copy_from_slice(&row);
+    let triple = upload(&gpu.0, (17, 3), format, &stripes);
     for filter in [Filter::Area, Filter::Bilinear] {
         let mut scaler = Scaler::new(&gpu.0, filter, (12, 1), fp).unwrap();
         for (left, right) in [(1, 11), (-2, 17)] {
@@ -434,6 +444,10 @@ fn horizontal_unorm_to_fp16_matches_two_pass_filtering() {
             let (expected, _) = read(&gpu, &reference);
             let output = scaler.apply(&src, (16, 1), dest).unwrap();
             check_pixels(&gpu, &output, 12 * 8, &expected[..12 * 8]);
+            if filter == Filter::Bilinear {
+                let output = scaler.apply(&triple, (16, 3), dest).unwrap();
+                check_pixels(&gpu, &output, 12 * 8, &expected[..12 * 8]);
+            }
         }
     }
 }
@@ -710,6 +724,28 @@ fn area_averages_one_white_column_in_four_to_a_flat_quarter() {
     let (bytes, pitch) = read(&gpu, &scaler.apply(&source, (64, 16), quarter).unwrap());
     let blue: Vec<u8> = (0..4).flat_map(|y| (0..16).map(move |x| y * pitch + x * 4)).map(|i| bytes[i]).collect();
     assert!(blue.iter().all(|&b| (63..=65).contains(&b)), "{blue:?}");
+}
+
+#[test]
+fn bilinear_three_to_one_selects_unorm_centers_including_alpha() {
+    let gpu = warp();
+    let mut pixels = vec![255; 49 * 49 * 4];
+    let mut expected = Vec::new();
+    for i in 0..=255u8 {
+        let x = usize::from(i % 16) * 3 + 1;
+        let y = usize::from(i / 16) * 3 + 1;
+        let at = (y * 49 + x) * 4;
+        let pixel = [i, 255 - i, i ^ 0x55, i.wrapping_mul(3)];
+        pixels[at..at + 4].copy_from_slice(&pixel);
+        expected.extend_from_slice(&pixel);
+    }
+    let full = RECT { left: 0, top: 0, right: 16, bottom: 16 };
+    for format in [DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM] {
+        let src = upload(&gpu.0, (49, 49), format, &pixels);
+        let mut scaler = Scaler::new(&gpu.0, Filter::Bilinear, (16, 16), format).unwrap();
+        let out = scaler.apply(&src, (48, 48), full).unwrap();
+        check_pixels(&gpu, &out, 16 * 4, &expected);
+    }
 }
 
 #[test]
