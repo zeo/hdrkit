@@ -418,8 +418,15 @@ impl Scaler {
         let down = [(dest.left - shift) as f32, dest.top as f32, 1.0, sy, 0.0, 1.0, taps(sy), content.1 as f32];
         self.program.draw(source, |c| upload(c, &self.pass, &across), &[(0, middle_view, viewport(0, 0, between))])?;
         let setup = |c: &ID3D11DeviceContext| unsafe {
-            // A full viewport overwrites every pixel. Clear only when padding may remain.
-            if dest != (RECT { left: 0, top: 0, right: target.0 as i32, bottom: target.1 as i32 }) {
+            // A clipped cover viewport still writes every pixel. Keep clearing for
+            // padding, empty rectangles and extents outside normal texture bounds.
+            let covers = dest.left <= 0
+                && dest.top <= 0
+                && dest.right >= target.0 as i32
+                && dest.bottom >= target.1 as i32
+                && dest.right.abs_diff(dest.left) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+                && dest.bottom.abs_diff(dest.top) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+            if !covers {
                 c.ClearRenderTargetView(target_view, &[0.0, 0.0, 0.0, 1.0]);
             }
             upload(c, &self.pass, &down);

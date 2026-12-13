@@ -494,11 +494,25 @@ fn resizing_clears_uncovered_pixels_even_when_the_viewport_is_target_sized() {
     let full = RECT { left: 0, top: 0, right: 6, bottom: 4 };
     // Same dimensions, but the top row and left column are outside the shifted viewport.
     let shifted = RECT { left: 1, top: 1, right: 7, bottom: 5 };
-    for (rect, pixel) in [(full, [255, 0, 0, 255]), (shifted, [0, 128, 0, 64]), (full, [0, 0, 255, 128])] {
+    let cover = RECT { left: -1, top: -1, right: 7, bottom: 5 };
+    let trailing = RECT { left: -1, top: -1, right: 5, bottom: 3 };
+    for (rect, pixel) in [
+        (full, [255, 0, 0, 255]),
+        (shifted, [0, 128, 0, 64]),
+        (cover, [192, 0, 32, 128]),
+        (trailing, [0, 64, 128, 191]),
+        (full, [0, 0, 255, 128]),
+    ] {
         let input = upload(&gpu.0, (3, 2), format, &pixel.repeat(6));
         let output = scaler.apply(&input, (3, 2), rect).unwrap();
         let expected = (0..24)
-            .flat_map(|i| if i % 6 < rect.left || i / 6 < rect.top { [0, 0, 0, 255] } else { pixel })
+            .flat_map(|i| {
+                if !(rect.left..rect.right).contains(&(i % 6)) || !(rect.top..rect.bottom).contains(&(i / 6)) {
+                    [0, 0, 0, 255]
+                } else {
+                    pixel
+                }
+            })
             .collect::<Vec<_>>();
         check_pixels(&gpu, &output, 24, &expected);
     }
