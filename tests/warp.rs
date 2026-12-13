@@ -282,6 +282,10 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
         (Filter::Area, fp16, (8, 8), crop, 1),
         (Filter::Lanczos, fp16, (8, 8), crop, 2),
         (Filter::Lanczos, fp16, (8, 8), full, 2),
+        (Filter::Area, fp16, (4, 8), full, 1),
+        (Filter::Bilinear, fp16, (8, 4), inset, 1),
+        (Filter::Bicubic, fp16, (8, 4), inset, 2),
+        (Filter::Area, rgba, (8, 4), inset, 2),
         (Filter::Area, bgra, (8, 8), inset, 2),
     ] {
         let mut scaler = Scaler::new(device, filter, (8, 8), format).unwrap();
@@ -409,6 +413,27 @@ fn unscaled_unorm_conversions_match_a_two_pass_reference() {
             let mut scaler = Scaler::new(&gpu.0, filter, (18, 18), to).unwrap();
             let out = scaler.apply(&src, (16, 16), dest).unwrap();
             check_pixels(&gpu, &out, row_bytes, &expected);
+        }
+    }
+}
+
+#[test]
+fn horizontal_unorm_to_fp16_matches_two_pass_filtering() {
+    let gpu = warp();
+    let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let row: Vec<_> = (0..17_u8).flat_map(|x| [x * 11, x * 3, 255 - x, x * 13]).collect();
+    let src = upload(&gpu.0, (17, 1), format, &row);
+    let taller = upload(&gpu.0, (17, 2), format, &row.repeat(2));
+    for filter in [Filter::Area, Filter::Bilinear] {
+        let mut scaler = Scaler::new(&gpu.0, filter, (12, 1), fp).unwrap();
+        for (left, right) in [(1, 11), (-2, 17)] {
+            let dest = RECT { left, top: 0, right, bottom: 1 };
+            // Averaging identical rows forces the vertical pass without changing any samples.
+            let reference = scaler.apply(&taller, (16, 2), dest).unwrap();
+            let (expected, _) = read(&gpu, &reference);
+            let output = scaler.apply(&src, (16, 1), dest).unwrap();
+            check_pixels(&gpu, &output, 12 * 8, &expected[..12 * 8]);
         }
     }
 }

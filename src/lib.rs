@@ -365,9 +365,10 @@ impl Filter {
 }
 
 /// Resamples the content of a frame into a rect of a fixed size target, black around it.
-/// Resizing uses two separable passes through an intermediate texture.
+/// Resizing normally uses two separable passes through an intermediate texture.
 pub struct Scaler {
     filter: Filter,
+    format: DXGI_FORMAT,
     program: Program,
     pass: ID3D11Buffer,
     output: (ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32)),
@@ -391,6 +392,7 @@ impl Scaler {
         let view = view(device, &texture, format)?;
         Ok(Self {
             filter,
+            format,
             program,
             pass: constants(device, 32)?,
             output: (texture, view, size),
@@ -406,9 +408,8 @@ impl Scaler {
         let size = (desc.Width, desc.Height);
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
         if source != &self.output.0
-            && dest.right.checked_sub(dest.left) == Some(content.0 as i32)
             && dest.bottom.checked_sub(dest.top) == Some(content.1 as i32)
-            && self.blit_unscaled(source, &desc, content, dest)?
+            && self.blit_horizontal(source, &desc, content, dest)?
         {
             return Ok(self.output.0.clone());
         }
@@ -450,17 +451,33 @@ impl Scaler {
         Ok(output.clone())
     }
 
-    // A window can occupy just the top-left part of a larger frame-pool texture. Transfer its
-    // content without filtering the unused right/bottom edges or allocating an FP16 pass.
-    fn blit_unscaled(
+    // With no vertical resize, copies and some conversions don't need an intermediate.
+    fn blit_horizontal(
         &mut self,
         source: &ID3D11Texture2D,
         src: &D3D11_TEXTURE2D_DESC,
         content: (u32, u32),
         dest: RECT,
     ) -> Result<bool> {
-        let (output, view, _) = &self.output;
-        let dst = description(output);
+        let width = dest.right.abs_diff(dest.left);
+        if dest.left >= dest.right || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION {
+            return Ok(false);
+        }
+        let (output, view, size) = &self.output;
+        // The output's creation parameters never change. Only the caller's
+        // frame needs a per-call descriptor query.
+        let dst = texture_desc(*size, self.format);
+        let resize = width != content.0;
+        // A horizontal filter normally rounds to FP16 before the vertical pass.
+        // Direct FP16 output keeps that rounding. Negative-lobe kernels may
+        // change signed zero or mix neighbors even in the 1:1 vertical pass.
+        if resize
+            && (dst.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+                || src.Format == dst.Format
+                || !matches!(self.filter, Filter::Area | Filter::Bilinear))
+        {
+            return Ok(false);
+        }
         // A draw clips automatically. A copy needs the intersection in both coordinate spaces.
         let target = RECT { left: 0, top: 0, right: dst.Width as i32, bottom: dst.Height as i32 };
         let visible = RECT {
@@ -479,22 +496,27 @@ impl Scaler {
         {
             return Ok(false);
         }
-        let between = (content.0.min(dst.Width.next_multiple_of(2)), content.1);
+        let between = (width.min(dst.Width.next_multiple_of(2)), content.1);
         if src.Format != dst.Format {
-            // At 1:1 the first pass can write the target directly. The views handle
-            // channel order and, for an FP16 output, the same rounding as the intermediate.
+            let (scale, taps) = if resize {
+                let scale = content.0 as f32 / width as f32;
+                (scale, self.filter.area_taps(scale, src.Format))
+            } else {
+                (1.0, 1.0)
+            };
             let setup = |c: &ID3D11DeviceContext| unsafe {
                 if !fills {
                     c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
                 }
                 // A draw clips to the target, but sampling still starts at the
                 // original destination offset. Area needs just one tap at 1:1.
-                let values = [dest.left as f32, dest.top as f32, 1.0, 1.0, 1.0, 0.0, content.0 as f32, 1.0];
+                let values = [dest.left as f32, dest.top as f32, scale, 1.0, 1.0, 0.0, content.0 as f32, taps];
                 upload(c, &self.pass, &values);
             };
-            self.program.draw(source, setup, &[(0, view, viewport(dest.left, dest.top, content))])?;
+            let dest_view = viewport(dest.left, dest.top, (width, content.1));
+            self.program.draw(source, setup, &[(0, view, dest_view)])?;
             // Don't allocate a replacement just to convert this frame.
-            if (clipped || self.capacity != (0, 0)) && !middle_fits(self.capacity, between) {
+            if (resize || clipped || self.capacity != (0, 0)) && !middle_fits(self.capacity, between) {
                 self.middle = None;
                 self.capacity = between;
             }
@@ -510,7 +532,7 @@ impl Scaler {
                 if !fills {
                     c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
                 }
-                // The caller checked that dest spans exactly content. Subtracting its origin from
+                // Copies only reach here when dest spans exactly content. Subtracting its origin from
                 // any edge of the nonempty intersection stays within the source content.
                 let region = D3D11_BOX {
                     left: (visible.left - dest.left) as u32,
@@ -872,8 +894,8 @@ fn viewport(left: i32, top: i32, size: (u32, u32)) -> D3D11_VIEWPORT {
     }
 }
 
-fn texture(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
-    let desc = D3D11_TEXTURE2D_DESC {
+fn texture_desc(size: (u32, u32), format: DXGI_FORMAT) -> D3D11_TEXTURE2D_DESC {
+    D3D11_TEXTURE2D_DESC {
         Width: size.0,
         Height: size.1,
         MipLevels: 1,
@@ -884,7 +906,11 @@ fn texture(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> Resu
         BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
         CPUAccessFlags: 0,
         MiscFlags: 0,
-    };
+    }
+}
+
+fn texture(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
+    let desc = texture_desc(size, format);
     let mut texture = None;
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
     texture.ok_or(Error::from(E_FAIL))
