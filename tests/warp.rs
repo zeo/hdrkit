@@ -663,6 +663,39 @@ fn a_vertical_crop_matches_the_filter_edges_of_the_full_image() {
 }
 
 #[test]
+fn a_tall_crop_keeps_its_fractional_phase_and_can_expand_for_a_stretch() {
+    let gpu = warp();
+    let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let size = (31, 129);
+    let pixels: Vec<_> =
+        (0..31 * 129).flat_map(|i| [i as u8, (i * 13) as u8, (i * 37) as u8, (i * 59) as u8]).collect();
+    let source = upload(&gpu.0, size, DXGI_FORMAT_B8G8R8A8_UNORM, &pixels);
+    let tall = RECT { left: 0, top: 0, right: 96, bottom: 400 };
+    let stretch = RECT { bottom: 30, ..tall };
+    let stride = 96 * 8;
+    for filter in [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos] {
+        let mut full = Scaler::new(&gpu.0, filter, (96, 400), fp).unwrap();
+        let mut crop = Scaler::new(&gpu.0, filter, (96, 30), fp).unwrap();
+        let (image, pitch) = read(&gpu, &full.apply(&source, size, tall).unwrap());
+        for top in [0, -183, -370, -181] {
+            let frame = crop.apply(&source, size, RECT { top, bottom: top + 400, ..tall }).unwrap();
+            let expected: Vec<_> = image
+                .chunks_exact(pitch)
+                .skip((-top) as usize)
+                .take(30)
+                .flat_map(|row| row[..stride].iter().copied())
+                .collect();
+            check_pixels(&gpu, &frame, stride, &expected);
+        }
+        let (image, pitch) = read(&gpu, &full.apply(&source, size, stretch).unwrap());
+        let expected: Vec<_> =
+            image.chunks_exact(pitch).take(30).flat_map(|row| row[..stride].iter().copied()).collect();
+        let frame = crop.apply(&source, size, stretch).unwrap();
+        check_pixels(&gpu, &frame, stride, &expected);
+    }
+}
+
+#[test]
 fn resizing_reads_only_the_active_part_of_the_intermediate() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;

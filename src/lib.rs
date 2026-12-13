@@ -252,7 +252,8 @@ Texture2D<float4> frame : register(t0);
 cbuffer Resample : register(b0) {
     // Destination origin, or the first pixel center for a direct Area box.
     float2 offset;
-    // source texels per output pixel on each axis
+    // Source step on the filtered axis. The other value is the row step
+    // on a horizontal pass or the scratch row offset on a vertical pass.
     float2 scale;
     // the axis this pass filters, the other passes straight through
     float2 axis;
@@ -320,12 +321,16 @@ float4 resample(float4 position : SV_Position) : SV_Target {
         float4 b = weightedPair(bl, br, first.x, scale.x);
         return weightedPair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)), first.y, scale.y);
     }
-    float2 s = (position.xy - offset) * scale;
-    float c = dot(s, axis);
+    float2 pixel = position.xy - offset;
+    precise float c = dot(pixel * scale.xx, axis);
     // a kernel never gets narrower than a source texel, so upscaling stays smooth
-    float k = max(dot(scale, axis), 1);
+    float k = max(scale.x, 1);
     float r = radius(k);
-    int2 across = int2(floor(s * (1 - axis)));
+    // Horizontal: (0, pixel.y * row step). Vertical: (pixel.x, row offset).
+    // Only the final load address changes, never the filter phase or clamp.
+    // axis.x is +0 or 1. Pass-through positions are nonnegative, and the
+    // negative row offset is already integral, so truncation matches floor.
+    int2 across = int2(pixel.x * axis.y, asuint(axis.x) ? pixel.y * scale.y : scale.y);
     int last = int(limit.x) - 1;
     float areaTaps = limit.y;
     // The sample centered at ceil(c+r)+0.5 is always outside the filter window.
@@ -435,6 +440,9 @@ pub struct Scaler {
     // A direct blit may retire the texture but keep its intended replacement
     // size. A later resize can still use the same few rows of slack.
     capacity: (u32, u32),
+    // A tall crop can back the logical size with fewer rows (D3D11 limit: 16K).
+    middle_rows: u16,
+    expanded: bool,
 }
 
 impl Scaler {
@@ -457,6 +465,8 @@ impl Scaler {
             output: (texture, view, size),
             middle: None,
             capacity: (0, 0),
+            middle_rows: 0,
+            expanded: false,
         })
     }
 
@@ -489,19 +499,34 @@ impl Scaler {
         let shift = dest.left.clamp(-((extent.0 - width) as i32), 0);
         let between = (width, content.1);
         let capacity = if middle_fits(self.capacity, between) { self.capacity } else { between };
+        let (first, rows) = horizontal_rows(content.1, dest, target.1);
+        if self.middle.is_some() && self.capacity == capacity && rows > u32::from(self.middle_rows) {
+            // A stretch or a wider source can outgrow the window. Retire
+            // it first and expand only once, even across repeated switches.
+            self.middle = None;
+            self.expanded = true;
+        }
         if self.middle.is_none() || self.capacity != capacity {
-            let texture = texture(&self.program.device, capacity, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+            let height = if self.expanded {
+                capacity.1
+            } else {
+                scratch_rows(capacity, desc.Width, extent.1, target.1).max(rows)
+            };
+            let texture = texture(&self.program.device, (capacity.0, height), DXGI_FORMAT_R16G16B16A16_FLOAT)?;
             let view = view(&self.program.device, &texture, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
             self.middle = Some((texture, view));
             self.capacity = capacity;
+            self.middle_rows = height as u16;
         }
         let (middle, middle_view) = self.middle.as_ref().expect("created");
         let taps = |scale| self.filter.area_taps(scale, desc.Format);
         let sx = content.0 as f32 / extent.0 as f32;
         let sy = content.1 as f32 / extent.1 as f32;
-        let across = [shift as f32, 0.0, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
-        let down = [(dest.left - shift) as f32, dest.top as f32, 1.0, sy, 0.0, 1.0, content.1 as f32, taps(sy)];
-        let visible = horizontal_viewport(between, dest, target.1);
+        let origin = if u32::from(self.middle_rows) < content.1 { first } else { 0 };
+        let visible = viewport(0, (first - origin) as i32, (width, rows));
+        let offset = -(origin as f32);
+        let across = [shift as f32, offset, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
+        let down = [(dest.left - shift) as f32, dest.top as f32, sy, offset, 0.0, 1.0, content.1 as f32, taps(sy)];
         self.program.draw(source, |c| upload(c, &self.pass, &across), &[(0, middle_view, visible)])?;
         let setup = |c: &ID3D11DeviceContext| unsafe {
             if !covers_target(dest, *target) {
@@ -636,25 +661,52 @@ impl Scaler {
     }
 }
 
-// Only draw rows that the vertical filter can read. Keep their absolute positions
-// so panning changes neither the allocation nor either pass's sample coordinates.
-fn horizontal_viewport(size: (u32, u32), dest: RECT, target_height: u32) -> D3D11_VIEWPORT {
+// Cover pans and aspect-preserving zooms on the same input. A reuse
+// keeps destination width times source height within SPARE_TEXELS of
+// the logical area (or larger). Dividing by the full input width gives
+// a lower bound on zoom height. Allow two pixels of rounding per axis.
+fn scratch_rows(size: (u32, u32), source_width: u32, height: u32, target: u32) -> u32 {
+    let (width, source) = size;
+    let limit = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    if height <= target + 6 || height > limit || width > limit {
+        return source;
+    }
+    let area = (width * source).saturating_sub(SPARE_TEXELS + 2 * source);
+    let shortest = (area / source_width).saturating_sub(2);
+    if shortest <= target + 6 || height < shortest {
+        return source;
+    }
+    // Both skip margins below cost at most six output rows, eight source
+    // rows and one row from flooring both ends separately.
+    let rows = ((target + 6) * source).div_ceil(shortest) + 9;
+    if rows * 2 <= source {
+        rows
+    } else {
+        source
+    }
+}
+
+// Find the absolute source rows that the vertical filter can read.
+fn horizontal_rows(source: u32, dest: RECT, target_height: u32) -> (u32, u32) {
     let target = target_height as i32;
     let height = dest.bottom.abs_diff(dest.top);
     if (dest.top >= 0 && dest.bottom <= target)
-        || dest.top >= target
-        || dest.bottom <= 0
         || dest.top >= dest.bottom
         || height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
     {
-        return viewport(0, 0, size);
+        return (0, source);
+    }
+    // A fully hidden pan needs no samples. Keep one valid row instead of
+    // growing a compact window just to clear the output.
+    if dest.top >= target || dest.bottom <= 0 {
+        return (0, 1);
     }
     // Lanczos is widest: three output pixels when shrinking or three source
     // texels when growing. Keep both margins plus a texel for float rounding.
-    let skip = |pixels: u32| (pixels.saturating_sub(3) * size.1 / height).saturating_sub(4);
+    let skip = |pixels: u32| (pixels.saturating_sub(3) * source / height).saturating_sub(4);
     let first = skip(dest.top.min(0).unsigned_abs());
     let last = skip((dest.bottom - target).max(0) as u32);
-    viewport(0, first as i32, (size.0, size.1 - first - last))
+    (first, source - first - last)
 }
 
 // Both passes use only the active viewport, including the vertical shader's explicit
@@ -663,11 +715,12 @@ fn middle_fits(capacity: (u32, u32), active: (u32, u32)) -> bool {
     active.0 <= capacity.0 && active.1 <= capacity.1 && !middle_oversized(capacity, active)
 }
 
+// 64 KiB of RGBA16F covers four 1920-wide rows or two at 3840.
+const SPARE_TEXELS: u32 = 64 * 1024 / 8;
+
 fn middle_oversized(capacity: (u32, u32), active: (u32, u32)) -> bool {
-    // 64 KiB of RGBA16F covers four 1920-wide rows or two at 3840.
-    const SPARE_TEXELS: u64 = 64 * 1024 / 8;
     let texels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
-    texels(capacity).saturating_sub(texels(active)) > SPARE_TEXELS
+    texels(capacity).saturating_sub(texels(active)) > u64::from(SPARE_TEXELS)
 }
 
 /// Full viewport pixel shader passes from one texture, compiled at startup with the
@@ -1105,6 +1158,23 @@ mod tests {
         }
         assert_eq!(Filter::Area.area_taps(1.125, DXGI_FORMAT_R16G16B16A16_FLOAT), 0.0);
         assert_eq!(Filter::Bicubic.area_taps(1.125, unorm), 0.0);
+    }
+
+    #[test]
+    fn tall_crop_rows_cover_every_pan_including_the_reuse_slack() {
+        let size = (1920, 1920);
+        let capacity = scratch_rows(size, 1080, 3414, 1080);
+        assert!(capacity <= 624);
+        assert_eq!(scratch_rows(size, 1080, 1080, 1080), size.1);
+        assert_eq!(scratch_rows(size, 1080, 16_385, 1080), size.1);
+        for (width, source, height) in [(1920, 1920, 3414_i32), (1916, 1920, 3404), (1920, 1916, 3404)] {
+            assert!(middle_fits(size, (width, source)));
+            for top in -height..=1080 {
+                let dest = RECT { left: 0, top, right: width as i32, bottom: top + height };
+                let (first, rows) = horizontal_rows(source, dest, 1080);
+                assert!(rows > 0 && rows <= capacity && first + rows <= source);
+            }
+        }
     }
 
     #[test]
