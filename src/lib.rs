@@ -317,8 +317,8 @@ impl Filter {
     }
 }
 
-/// Resamples the content of a frame into a rect of a fixed size target, black around it, in two
-/// separable passes through a half way texture.
+/// Resamples the content of a frame into a rect of a fixed size target, black around it.
+/// Resizing uses two separable passes through an intermediate texture.
 pub struct Scaler {
     program: Program,
     pass: ID3D11Buffer,
@@ -344,7 +344,7 @@ impl Scaler {
         if source != output
             && dest.right.checked_sub(dest.left) == Some(content.0 as i32)
             && dest.bottom.checked_sub(dest.top) == Some(content.1 as i32)
-            && self.copy_unscaled(source, &desc, content, dest)?
+            && self.blit_unscaled(source, &desc, content, dest)?
         {
             return Ok(output.clone());
         }
@@ -377,9 +377,9 @@ impl Scaler {
         Ok(output.clone())
     }
 
-    // A window can occupy just the top-left part of a larger frame-pool texture. Copy its
+    // A window can occupy just the top-left part of a larger frame-pool texture. Transfer its
     // content without filtering the unused right/bottom edges or allocating an FP16 pass.
-    fn copy_unscaled(
+    fn blit_unscaled(
         &self,
         source: &ID3D11Texture2D,
         src: &D3D11_TEXTURE2D_DESC,
@@ -395,10 +395,26 @@ impl Scaler {
             || dest.top < 0
             || dest.right > dst.Width as i32
             || dest.bottom > dst.Height as i32
-            || !can_copy(src, &dst, whole)
+            || !can_blit(src, &dst, whole)
+            // After a resize, let the two-pass path replace mismatched scratch as usual.
+            || (src.Format != dst.Format && self.middle.as_ref().is_some_and(|m| !middle_fits(m.2, content)))
             || unsafe { source.GetDevice()? } != self.program.device
         {
             return Ok(false);
+        }
+        if src.Format != dst.Format {
+            // At 1:1, the shader can convert BGRA8 and RGBA8 directly. The texture and
+            // render-target views handle channel order; no FP16 intermediate is needed.
+            let setup = |c: &ID3D11DeviceContext| unsafe {
+                if !fills {
+                    c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
+                }
+                let values =
+                    [dest.left as f32, dest.top as f32, 1.0, 1.0, 1.0, 0.0, content.0 as f32, content.1 as f32];
+                upload(c, &self.pass, &values);
+            };
+            self.program.draw(source, setup, &[(0, view, viewport(dest.left, dest.top, content))])?;
+            return Ok(true);
         }
         let c = &self.program.context;
         unsafe {
@@ -637,11 +653,11 @@ impl Pq {
 }
 
 // Keep partial FP16 captures on the shader path: even a 1:1 kernel can affect signed zero
-// or round small values. Conversions, array views and mip chains also stay on that path.
-fn can_copy(src: &D3D11_TEXTURE2D_DESC, dst: &D3D11_TEXTURE2D_DESC, whole: bool) -> bool {
-    (matches!(src.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM)
-        || (whole && src.Format == DXGI_FORMAT_R16G16B16A16_FLOAT))
-        && src.Format == dst.Format
+// or round small values. Other conversions, arrays and mip chains still need both passes.
+fn can_blit(src: &D3D11_TEXTURE2D_DESC, dst: &D3D11_TEXTURE2D_DESC, whole: bool) -> bool {
+    let unorm8 = |format| matches!(format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM);
+    (unorm8(src.Format) && unorm8(dst.Format)
+        || (whole && src.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && src.Format == dst.Format))
         && src.ArraySize == dst.ArraySize
         && src.MipLevels == dst.MipLevels
         && src.SampleDesc == dst.SampleDesc
@@ -777,6 +793,31 @@ mod tests {
         assert!(!middle_fits(size, (4097, 2159)));
         assert!(!middle_fits(size, (4094, 2161)));
         assert!(!middle_fits(size, (640, 360)));
+    }
+
+    #[test]
+    fn direct_channel_conversion_requires_a_plain_unorm_view() {
+        let src = D3D11_TEXTURE2D_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let dst = D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_B8G8R8A8_UNORM, ..src };
+        assert!(can_blit(&src, &dst, false));
+        for other in [
+            D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, ..src },
+            D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_R8G8B8A8_SNORM, ..src },
+            D3D11_TEXTURE2D_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..src },
+            D3D11_TEXTURE2D_DESC { ArraySize: 2, ..src },
+            D3D11_TEXTURE2D_DESC { MipLevels: 2, ..src },
+            D3D11_TEXTURE2D_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..src },
+            D3D11_TEXTURE2D_DESC { BindFlags: 0, ..src },
+        ] {
+            assert!(!can_blit(&other, &dst, true));
+        }
     }
 
     #[test]

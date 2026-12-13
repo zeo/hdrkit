@@ -268,6 +268,31 @@ fn unscaled_window_crops_padding_and_clears_the_previous_frame() {
 }
 
 #[test]
+fn unscaled_channel_conversion_preserves_alpha_crop_and_black_padding() {
+    let gpu = warp();
+    let bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let pixels: Vec<_> = (0..=255u8).flat_map(|i| [i ^ 0x55, 255 - i, i / 2, i]).collect();
+    let mut expected = [0, 0, 0, 255].repeat(18 * 16);
+    for y in 0..15 {
+        for x in 0..14 {
+            let at = (y * 16 + x) * 4;
+            let out = ((y + 1) * 18 + x + 2) * 4;
+            expected[out..out + 4].copy_from_slice(&[pixels[at + 2], pixels[at + 1], pixels[at], pixels[at + 3]]);
+        }
+    }
+    let inset = RECT { left: 2, top: 1, right: 16, bottom: 16 };
+    for (from, to) in [(bgra, rgba), (rgba, bgra)] {
+        let src = upload(&gpu.0, (16, 16), from, &pixels);
+        for filter in [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos] {
+            let mut scaler = Scaler::new(&gpu.0, filter, (18, 16), to).unwrap();
+            let out = scaler.apply(&src, (14, 15), inset).unwrap();
+            check_pixels(&gpu, &out, 18 * 4, &expected);
+        }
+    }
+}
+
+#[test]
 fn unscaled_window_clips_at_the_target_and_can_read_the_previous_output() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;
