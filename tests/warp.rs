@@ -200,6 +200,28 @@ fn check_pixels(gpu: &(ID3D11Device, ID3D11DeviceContext), texture: &ID3D11Textu
 }
 
 #[test]
+fn restarted_scalers_use_their_own_device_and_filter() {
+    let source: Vec<u8> = (0..32_u8).flat_map(|i| [i.wrapping_mul(73), i * 7, 0, 255]).collect();
+    let dest = RECT { left: 0, top: 0, right: 7, bottom: 2 };
+    let run = |gpu: &(ID3D11Device, ID3D11DeviceContext), filter| {
+        let input = upload(&gpu.0, (16, 2), DXGI_FORMAT_B8G8R8A8_UNORM, &source);
+        let mut scaler = Scaler::new(&gpu.0, filter, (7, 2), DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let texture = scaler.apply(&input, (16, 2), dest).unwrap();
+        assert_eq!(unsafe { texture.GetDevice() }.unwrap(), gpu.0);
+        let (bytes, pitch) = read(gpu, &texture);
+        bytes.chunks_exact(pitch).flat_map(|row| row[..28].iter().copied()).collect::<Vec<_>>()
+    };
+    let filters = [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos];
+    let first = warp();
+    let expected = filters.map(|filter| run(&first, filter));
+    let second = warp();
+    for (i, filter) in filters.into_iter().enumerate().rev() {
+        assert!(!expected[..i].contains(&expected[i]), "{filter:?} matched a different filter");
+        assert_eq!(run(&second, filter), expected[i]);
+    }
+}
+
+#[test]
 fn every_filter_is_identity_at_one_to_one() {
     let gpu = warp();
     let gradient: Vec<u8> = (0..=255u8).flat_map(|i| [i, 255 - i, i / 2, i ^ 0x55]).collect();

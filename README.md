@@ -10,7 +10,7 @@ With HDR on, the compositor hands you scRGB FP16: linear light where 1.0 is 80 n
 - `mastering(monitor)` gives the panel's primaries and luminance range for an HDR10 file's `mdcv` and `clli` boxes. If the driver's primaries are zero or out of range, it falls back to P3 D65.
 - `Scaler` resamples into a letterboxed target with bilinear, area, Catmull-Rom bicubic or Lanczos-3. Full-frame 1:1 copies of matching BGRA8/RGBA8 UNORM or scRGB FP16 textures reuse the scaler’s own output without a shader pass or an intermediate allocation. Unscaled matching BGRA8/RGBA8 UNORM windows can also skip both passes when cropped to their content, clipped at the target edges or padded with black. At 1:1, BGRA8 and RGBA8 UNORM can convert to each other in one shader pass, preserving alpha. Bilinear, area and bicubic can also convert these formats to FP16 in one pass at 1:1. Lanczos retains both passes for FP16 conversion to preserve its rounding. Resizes and other format conversions run as two separable passes through an FP16 texture. Every kernel except bilinear widens with the downscale ratio, so a 4:1 shrink averages detail where a fixed kernel would alias it.
 
-Shaders compile when each object is built, with the `d3dcompiler_47.dll` that ships with Windows.
+Shaders compile on first use with the `d3dcompiler_47.dll` that ships with Windows. The process reuses only the compiled bytes (one set for tonemapping, one for PQ and one per filter). Each object still creates its own shaders and textures on the supplied device.
 
 ## use
 

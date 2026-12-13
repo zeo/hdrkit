@@ -2,6 +2,8 @@
 //! scRGB frames to sRGB, write scRGB or sRGB frames as HDR10 P010, and resample with kernels that
 //! widen with the downscale ratio.
 
+use std::sync::OnceLock;
+
 /// Every D3D11 type in this crate's API comes from this version of `windows`. Callers on another
 /// version can pass interfaces across with `Interface::into_raw` and `from_raw`.
 pub use windows;
@@ -329,7 +331,14 @@ pub struct Scaler {
 
 impl Scaler {
     pub fn new(device: &ID3D11Device, filter: Filter, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
-        let program = Program::new(device, RESAMPLE, &[s!("resample")], &[(s!("FILTER"), filter as u8 as f32)])?;
+        static CODE: [OnceLock<Bytecode>; 4] = [const { OnceLock::new() }; 4];
+        let program = Program::new(
+            device,
+            &CODE[filter as usize],
+            RESAMPLE,
+            &[s!("resample")],
+            &[(s!("FILTER"), filter as u8 as f32)],
+        )?;
         let texture = texture(device, size, format)?;
         let view = view(device, &texture, format)?;
         Ok(Self { filter, program, pass: constants(device, 32)?, output: (texture, view, size), middle: None })
@@ -494,8 +503,15 @@ struct Program {
     pixels: Vec<ID3D11PixelShader>,
 }
 
-impl Program {
-    fn new(device: &ID3D11Device, source: &str, entries: &[PCSTR], defines: &[(PCSTR, f32)]) -> Result<Self> {
+// Keep only the compiled bytes across capture restarts. The device and all shader objects
+// still belong to one program. Each cache slot has fixed source, entry points and defines.
+struct Bytecode {
+    vertex: Box<[u8]>,
+    pixels: Vec<Box<[u8]>>,
+}
+
+impl Bytecode {
+    fn new(source: &str, entries: &[PCSTR], defines: &[(PCSTR, f32)]) -> Result<Self> {
         let source = [VERTEX, source].concat();
         let values: Vec<String> = defines.iter().map(|(_, v)| format!("{v:e}\0")).collect();
         let mut macros: Vec<D3D_SHADER_MACRO> = defines
@@ -504,15 +520,38 @@ impl Program {
             .map(|((name, _), value)| D3D_SHADER_MACRO { Name: *name, Definition: PCSTR(value.as_ptr()) })
             .collect();
         macros.push(D3D_SHADER_MACRO::default());
+        let code = |entry, target| {
+            let blob = unsafe { compile(&source, entry, target, &macros)? };
+            Ok::<_, Error>(Box::from(bytes(&blob)))
+        };
+        let vertex = code(s!("vs"), s!("vs_5_0"))?;
+        let pixels = entries.iter().map(|&entry| code(entry, s!("ps_5_0"))).collect::<Result<_>>()?;
+        Ok(Self { vertex, pixels })
+    }
+}
+
+impl Program {
+    fn new(
+        device: &ID3D11Device,
+        cache: &OnceLock<Bytecode>,
+        source: &str,
+        entries: &[PCSTR],
+        defines: &[(PCSTR, f32)],
+    ) -> Result<Self> {
+        let code = if let Some(code) = cache.get() {
+            code
+        } else {
+            // A failed compile is retryable. Concurrent first users can race to publish identical bytes.
+            let compiled = Bytecode::new(source, entries, defines)?;
+            cache.get_or_init(|| compiled)
+        };
         unsafe {
-            let vertex = compile(&source, s!("vs"), s!("vs_5_0"), &macros)?;
             let mut vs = None;
-            device.CreateVertexShader(bytes(&vertex), None, Some(&mut vs))?;
+            device.CreateVertexShader(&code.vertex, None, Some(&mut vs))?;
             let mut pixels = Vec::with_capacity(entries.len());
-            for &entry in entries {
-                let pixel = compile(&source, entry, s!("ps_5_0"), &macros)?;
+            for pixel in &code.pixels {
                 let mut ps = None;
-                device.CreatePixelShader(bytes(&pixel), None, Some(&mut ps))?;
+                device.CreatePixelShader(pixel, None, Some(&mut ps))?;
                 pixels.push(ps.ok_or(Error::from(E_FAIL))?);
             }
             Ok(Self {
@@ -574,7 +613,8 @@ const KNEE: f32 = 0.8;
 
 impl Tonemap {
     pub fn new(device: &ID3D11Device, display: Display) -> Result<Self> {
-        let program = Program::new(device, TONEMAP, &[s!("sdr")], &[])?;
+        static CODE: OnceLock<Bytecode> = OnceLock::new();
+        let program = Program::new(device, &CODE, TONEMAP, &[s!("sdr")], &[])?;
         Ok(Self { program, curve: constants(device, 16)?, values: curve(display), target: None })
     }
 
@@ -623,7 +663,8 @@ impl Pq {
         }
         let mut targets = Vec::new();
         targets.try_reserve_exact(count).map_err(|_| Error::from(E_OUTOFMEMORY))?;
-        let program = Program::new(device, PQ, &[s!("luma"), s!("chroma")], &[])?;
+        static CODE: OnceLock<Bytecode> = OnceLock::new();
+        let program = Program::new(device, &CODE, PQ, &[s!("luma"), s!("chroma")], &[])?;
         unsafe {
             let mut sampler = None;
             device.CreateSamplerState(
