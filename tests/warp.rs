@@ -246,9 +246,9 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
     let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_PIPELINE_STATISTICS, MiscFlags: 0 };
     unsafe { device.CreateQuery(&desc, Some(&mut query)).unwrap() };
     let query = query.unwrap();
-    let draws = |scaler: &mut Scaler, content, dest| {
+    let draws = |scaler: &mut Scaler, input: &ID3D11Texture2D, content, dest| {
         unsafe { context.Begin(&query) };
-        let output = scaler.apply(&source, content, dest).unwrap();
+        let output = scaler.apply(input, content, dest).unwrap();
         unsafe { context.End(&query) };
         read(&gpu, &output);
         let mut stats = D3D11_QUERY_DATA_PIPELINE_STATISTICS::default();
@@ -300,13 +300,23 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
         (Filter::Area, fp16, (8, 7), inset, 2),
     ] {
         let mut scaler = Scaler::new(device, filter, (8, 8), format).unwrap();
-        assert_eq!(draws(&mut scaler, content, dest), triangles, "{filter:?} {format:?} {content:?} {dest:?}");
+        assert_eq!(draws(&mut scaler, &source, content, dest), triangles, "{filter:?} {format:?} {content:?} {dest:?}");
         scaler.apply(&tall, (8, 1033), full).unwrap();
         assert_eq!(
-            draws(&mut scaler, content, dest),
+            draws(&mut scaler, &source, content, dest),
             triangles,
             "after resize: {filter:?} {format:?} {content:?} {dest:?}"
         );
+    }
+    let hdr = upload(device, (8, 8), fp16, &[0; 8 * 8 * 8]);
+    for (filter, format, content, triangles) in [
+        (Filter::Area, fp16, (8, 8), 1),
+        (Filter::Area, fp16, (8, 7), 2),
+        (Filter::Area, bgra, (8, 8), 2),
+        (Filter::Bilinear, fp16, (8, 8), 2),
+    ] {
+        let mut scaler = Scaler::new(device, filter, (8, 8), format).unwrap();
+        assert_eq!(draws(&mut scaler, &hdr, content, inset), triangles, "{filter:?} {format:?} {content:?}");
     }
 }
 
@@ -696,6 +706,29 @@ fn area_halving_preserves_horizontal_fp16_rounding() {
             check_pixels(&gpu, &output, row_bytes, &expected);
         }
     }
+}
+
+#[test]
+fn area_halving_scrgb_matches_two_pass_signed_zero_and_nonfinite_results() {
+    let gpu = warp();
+    let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let size = (8, 8);
+    let edges = [0x0001, 0x8001, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x0000, 0x8000];
+    let pixels: Vec<_> = (0..64)
+        .flat_map(|i| [0x8000, if i % 2 == 0 { 0xfe44 } else { 0x7e01 }, edges[i % 8], edges[i / 8]])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let src = upload(&gpu.0, size, fp, &pixels);
+    let mut scaler = Scaler::new(&gpu.0, Filter::Area, size, fp).unwrap();
+    let full = RECT { left: 0, top: 0, right: 8, bottom: 8 };
+    let inset = RECT { left: 2, top: 2, right: 6, bottom: 6 };
+    // Feeding the previous output back requires the original two passes.
+    let copy = scaler.apply(&src, size, full).unwrap();
+    let reference = scaler.apply(&copy, size, inset).unwrap();
+    let (bytes, pitch) = read(&gpu, &reference);
+    let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..64]).copied().collect();
+    let output = scaler.apply(&src, size, inset).unwrap();
+    check_pixels(&gpu, &output, 64, &expected);
 }
 
 #[test]

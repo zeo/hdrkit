@@ -271,11 +271,14 @@ float radius(float k) {
     return 3 * k;
 }
 
+// Area measures coverage from the texel's left edge, not its center.
+float coverage(float edge, float k) {
+    return max(0, min(edge + 1, k / 2) - max(edge, -k / 2));
+}
+
 // weight of the texel whose center sits d source texels from the sample point
 float weight(float d, float k) {
     if (FILTER == 0) return max(0, 1 - abs(d));
-    // how much of the texel falls inside the output pixel's footprint
-    if (FILTER == 1) return max(0, min(d + 0.5, k / 2) - max(d - 0.5, -k / 2));
     float x = abs(d) / k;
     // catmull-rom
     if (FILTER == 2) return x < 1 ? (1.5 * x - 2.5) * x * x + 1 : x < 2 ? ((-0.5 * x + 2.5) * x - 4) * x + 2 : 0;
@@ -283,14 +286,22 @@ float weight(float d, float k) {
     return x < 3 ? 3 * sin(PI * x) * sin(PI * x / 3) / (PI * PI * x * x) : 0;
 }
 
+float4 averagePair(float4 a, float4 b) {
+    // Keep the second tap first in the mad, and preserve the Area loop's
+    // initial positive zero when both samples are negative zero.
+    precise float4 sum = mad(1, b, a);
+    precise float4 mean = mad(0.5, sum, 0);
+    return mean;
+}
+
 float4 resample(float4 position : SV_Position) : SV_Target {
     if (FILTER == 1 && limit.y < 0) {
-        // Each output covers exactly four active UNORM8 input texels.
+        // Each output covers exactly four active input texels.
         // Match the horizontal pass's FP16 rounding before averaging vertically.
         int3 p = int3(int2(position.xy - offset) * 2, 0);
-        float4 a = frame.Load(p) + frame.Load(p, int2(1, 0));
-        float4 b = frame.Load(p, int2(0, 1)) + frame.Load(p, int2(1, 1));
-        return (f16tof32(f32tof16(a * 0.5)) + f16tof32(f32tof16(b * 0.5))) * 0.5;
+        float4 a = averagePair(frame.Load(p), frame.Load(p, int2(1, 0)));
+        float4 b = averagePair(frame.Load(p, int2(0, 1)), frame.Load(p, int2(1, 1)));
+        return averagePair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)));
     }
     float2 s = (position.xy - offset) * scale;
     float c = dot(s, axis);
@@ -324,7 +335,7 @@ float4 resample(float4 position : SV_Position) : SV_Target {
     float4 sum = 0;
     float total = 0;
     [loop] for (int i = first; i < stop; i++) {
-        float w = weight(i + 0.5 - c, k);
+        float w = FILTER == 1 ? coverage(i - c, k) : weight(i + 0.5 - c, k);
         sum += w * frame.Load(int3(across + int2(axis) * clamp(i, 0, last), 0));
         total += w;
     }
@@ -472,7 +483,7 @@ impl Scaler {
         Ok(output.clone())
     }
 
-    // Handle a single source row or an exact 2x2 UNORM box without an intermediate.
+    // Handle a single source row or an exact 2x2 box without an intermediate.
     fn blit_single(
         &mut self,
         source: &ID3D11Texture2D,
@@ -517,7 +528,7 @@ impl Scaler {
         let whole = !resize && !clipped && fills && content == (src.Width, src.Height);
         if visible.left >= visible.right
             || visible.top >= visible.bottom
-            || !can_blit(src, &dst, whole, self.filter)
+            || !can_blit(src, &dst, whole || half, self.filter)
             || unsafe { source.GetDevice()? } != self.program.device
         {
             return Ok(false);
@@ -873,16 +884,16 @@ impl Pq {
     }
 }
 
-// Keep partial FP16 captures on the shader path: even a 1:1 kernel can affect signed zero
-// or round small values. Other conversions, arrays and mip chains still need both passes.
-fn can_blit(src: &D3D11_TEXTURE2D_DESC, dst: &D3D11_TEXTURE2D_DESC, whole: bool, filter: Filter) -> bool {
+// FP16 inputs need either a whole-frame copy or the 2x2 Area shader.
+// Even a partial 1:1 kernel can affect signed zero or round small values.
+fn can_blit(src: &D3D11_TEXTURE2D_DESC, dst: &D3D11_TEXTURE2D_DESC, allow_fp16: bool, filter: Filter) -> bool {
     let unorm8 = |format| matches!(format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM);
     // These kernels give only the center tap weight at 1:1. Lanczos can give neighbors
     // tiny nonzero weights, visible at FP16 precision, so keep its second pass.
     let expand = dst.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
         && matches!(filter, Filter::Bilinear | Filter::Area | Filter::Bicubic);
     (unorm8(src.Format) && (unorm8(dst.Format) || expand)
-        || (whole && src.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && src.Format == dst.Format))
+        || (allow_fp16 && src.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && src.Format == dst.Format))
         && src.ArraySize == dst.ArraySize
         && src.MipLevels == dst.MipLevels
         && src.SampleDesc == dst.SampleDesc
