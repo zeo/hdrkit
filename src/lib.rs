@@ -585,13 +585,27 @@ struct Program {
 // Keep only the compiled bytes across capture restarts. The device and all shader objects
 // still belong to one program. Each cache slot has fixed source, entry points and defines.
 struct Bytecode {
-    vertex: Box<[u8]>,
-    pixels: Vec<Box<[u8]>>,
+    vertex: &'static [u8],
+    pixels: Box<[Box<[u8]>]>,
+}
+
+// A failed compile is retryable. Concurrent first users can race to publish identical bytes.
+fn cached<T>(slot: &OnceLock<T>, build: impl FnOnce() -> Result<T>) -> Result<&T> {
+    if let Some(code) = slot.get() {
+        return Ok(code);
+    }
+    let code = build()?;
+    Ok(slot.get_or_init(|| code))
 }
 
 impl Bytecode {
     fn new(source: &str, entries: &[PCSTR], defines: &[(PCSTR, f32)]) -> Result<Self> {
-        let source = [VERTEX, source].concat();
+        // The fullscreen triangle doesn't depend on a filter or a pixel shader.
+        static TRIANGLE: OnceLock<Box<[u8]>> = OnceLock::new();
+        let vertex = cached(&TRIANGLE, || {
+            let blob = unsafe { compile(VERTEX, s!("vs"), s!("vs_5_0"), &[D3D_SHADER_MACRO::default()])? };
+            Ok(Box::from(bytes(&blob)))
+        })?;
         let values: Vec<String> = defines.iter().map(|(_, v)| format!("{v:e}\0")).collect();
         let mut macros: Vec<D3D_SHADER_MACRO> = defines
             .iter()
@@ -599,13 +613,12 @@ impl Bytecode {
             .map(|((name, _), value)| D3D_SHADER_MACRO { Name: *name, Definition: PCSTR(value.as_ptr()) })
             .collect();
         macros.push(D3D_SHADER_MACRO::default());
-        let code = |entry, target| {
-            let blob = unsafe { compile(&source, entry, target, &macros)? };
-            Ok::<_, Error>(Box::from(bytes(&blob)))
-        };
-        let vertex = code(s!("vs"), s!("vs_5_0"))?;
-        let pixels = entries.iter().map(|&entry| code(entry, s!("ps_5_0"))).collect::<Result<_>>()?;
-        Ok(Self { vertex, pixels })
+        let mut pixels = Vec::with_capacity(entries.len());
+        for &entry in entries {
+            let blob = unsafe { compile(source, entry, s!("ps_5_0"), &macros)? };
+            pixels.push(Box::from(bytes(&blob)));
+        }
+        Ok(Self { vertex, pixels: pixels.into_boxed_slice() })
     }
 }
 
@@ -617,16 +630,10 @@ impl Program {
         entries: &[PCSTR],
         defines: &[(PCSTR, f32)],
     ) -> Result<Self> {
-        let code = if let Some(code) = cache.get() {
-            code
-        } else {
-            // A failed compile is retryable. Concurrent first users can race to publish identical bytes.
-            let compiled = Bytecode::new(source, entries, defines)?;
-            cache.get_or_init(|| compiled)
-        };
+        let code = cached(cache, || Bytecode::new(source, entries, defines))?;
         unsafe {
             let mut vs = None;
-            device.CreateVertexShader(&code.vertex, None, Some(&mut vs))?;
+            device.CreateVertexShader(code.vertex, None, Some(&mut vs))?;
             let mut pixels = Vec::with_capacity(entries.len());
             for pixel in &code.pixels {
                 let mut ps = None;
@@ -948,6 +955,14 @@ fn rolloff(display: Display) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn different_pixel_programs_share_the_fullscreen_vertex_code() {
+        let tone = Bytecode::new(TONEMAP, &[s!("sdr")], &[]).unwrap();
+        let area = Bytecode::new(RESAMPLE, &[s!("resample")], &[(s!("FILTER"), Filter::Area as u8 as f32)]).unwrap();
+        assert_eq!(tone.vertex.as_ptr(), area.vertex.as_ptr());
+        assert_ne!(tone.pixels[0], area.pixels[0]);
+    }
 
     #[test]
     fn intermediate_reuse_is_bounded_and_fits_both_axes() {
