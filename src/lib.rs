@@ -250,7 +250,7 @@ float2 chroma(float4 position : SV_Position, float2 uv : TEXCOORD) : SV_Target {
 const RESAMPLE: &str = r#"
 Texture2D<float4> frame : register(t0);
 cbuffer Resample : register(b0) {
-    // Destination origin, or the first pixel center for a direct Area box.
+    // Destination origin, or the first pixel center for a direct 2x2 box.
     float2 offset;
     // Source step on the filtered axis. The other value is the row step
     // on a horizontal pass or the scratch row offset on a vertical pass.
@@ -258,7 +258,7 @@ cbuffer Resample : register(b0) {
     // the axis this pass filters, the other passes straight through
     float2 axis;
     // Content length on this axis, then the exact area tap count:
-    // 0 for a general filter or -1 for a 2x2 area box.
+    // 0 for a general filter or -1 for a direct 2x2 box.
     float2 limit;
 };
 
@@ -301,7 +301,7 @@ float4 weightedPair(float4 a, float4 b, float first, float step) {
 }
 
 float4 resample(float4 position : SV_Position) : SV_Target {
-    if (FILTER == 1 && limit.y < 0) {
+    if ((FILTER == 0 || FILTER == 1) && limit.y < 0) {
         // The offset includes half a pixel here. Sample from the left/top
         // edge and round to FP16 between the horizontal and vertical pairs.
         float2 edge = (position.xy - offset) * scale;
@@ -310,7 +310,7 @@ float4 resample(float4 position : SV_Position) : SV_Target {
         float4 tr = frame.Load(p, int2(1, 0));
         float4 bl = frame.Load(p, int2(0, 1));
         float4 br = frame.Load(p, int2(1, 1));
-        [branch] if (scale.x == 2) {
+        [branch] if (FILTER == 0 || scale.x == 2) {
             float4 a = averagePair(tl, tr);
             float4 b = averagePair(bl, br);
             return averagePair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)));
@@ -391,13 +391,16 @@ impl Filter {
 
     // Each axis touches just two texels per output, with exact edge positions.
     fn box_scale(self, source: (u32, u32), dest: (u32, u32)) -> Option<f32> {
-        if self != Self::Area {
+        if !matches!(self, Self::Bilinear | Self::Area) {
             return None;
         }
         let fits = |n, d| dest.1.checked_mul(n) == Some(source.1 * d) && dest.0.checked_mul(n) == Some(source.0 * d);
+        // At exactly half size, bilinear lands midway between texels on
+        // both axes. On UNORM input, averaging and multiplying each tap
+        // by 0.5 before adding are equivalent (exact power-of-two scale).
         if fits(2, 1) {
             Some(2.0)
-        } else if fits(3, 2) {
+        } else if self == Self::Area && fits(3, 2) {
             Some(1.5)
         } else {
             None
@@ -583,9 +586,10 @@ impl Scaler {
         let clipped = visible != dest;
         let fills = visible == target;
         let whole = !resize && !clipped && fills && content == (src.Width, src.Height);
+        let allow_fp16 = whole || (self.filter == Filter::Area && box_scale == Some(2.0));
         if visible.left >= visible.right
             || visible.top >= visible.bottom
-            || !can_blit(src, &dst, whole || box_scale == Some(2.0), self.filter)
+            || !can_blit(src, &dst, allow_fp16, self.filter)
             || unsafe { source.GetDevice()? } != self.program.device
         {
             return Ok(false);

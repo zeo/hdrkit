@@ -285,6 +285,11 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
         (Filter::Lanczos, fp16, (8, 8), full, 2),
         (Filter::Area, fp16, (4, 8), full, 1),
         (Filter::Bilinear, fp16, (8, 4), inset, 1),
+        (Filter::Bilinear, bgra, (8, 8), inset, 1),
+        (Filter::Bilinear, rgba, (8, 8), inset, 1),
+        (Filter::Bilinear, fp16, (8, 8), inset, 1),
+        (Filter::Bilinear, bgra, (6, 6), inset, 2),
+        (Filter::Bilinear, bgra, (8, 7), inset, 2),
         (Filter::Bilinear, bgra, (6, 6), small, 1),
         (Filter::Bilinear, rgba, (6, 2), small, 1),
         (Filter::Bilinear, fp16, (5, 6), small, 1),
@@ -721,7 +726,7 @@ fn resizing_reads_only_the_active_part_of_the_intermediate() {
 }
 
 #[test]
-fn area_box_reductions_preserve_horizontal_fp16_rounding() {
+fn box_reductions_preserve_horizontal_fp16_rounding() {
     let gpu = warp();
     let bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
     let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -735,8 +740,13 @@ fn area_box_reductions_preserve_horizontal_fp16_rounding() {
         let row_bytes = 10 * if to == fp { 8 } else { 4 };
         let src = upload(&gpu.0, (17, 11), from, &pixels);
         let tall = upload(&gpu.0, (17, 22), from, &doubled);
-        let mut scaler = Scaler::new(&gpu.0, Filter::Area, (10, 7), to).unwrap();
-        for (width, height, rows) in [(16, 10, 5), (12, 9, 6)] {
+        for (filter, width, height, rows) in [
+            (Filter::Area, 16, 10, 5),
+            (Filter::Area, 12, 9, 6),
+            // The four-row bilinear reference samples the two central rows.
+            (Filter::Bilinear, 16, 10, 5),
+        ] {
+            let mut scaler = Scaler::new(&gpu.0, filter, (10, 7), to).unwrap();
             for (left, top) in [(1, 1), (-2, -1), (-3, -1)] {
                 let dest = RECT { left, top, right: left + 8, bottom: top + rows };
                 let reference = scaler.apply(&tall, (width, height * 2), dest).unwrap();
