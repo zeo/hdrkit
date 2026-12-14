@@ -446,6 +446,7 @@ pub struct Scaler {
     // A tall crop can back the logical size with fewer rows (D3D11 limit: 16K).
     middle_rows: u16,
     expanded: bool,
+    direct_frames: u8,
 }
 
 impl Scaler {
@@ -470,7 +471,15 @@ impl Scaler {
             capacity: (0, 0),
             middle_rows: 0,
             expanded: false,
+            direct_frames: 0,
         })
+    }
+
+    /// Drop the intermediate texture and its view when pausing capture.
+    /// Returns whether there was a texture to release. The current output
+    /// stays valid; only a later two-pass resize needs to allocate again.
+    pub fn release_scratch(&mut self) -> bool {
+        self.middle.take().is_some()
     }
 
     /// Scales the `content` region of `source` into `dest` of the output and returns the output,
@@ -485,9 +494,18 @@ impl Scaler {
             if (scale.is_some() || self.filter.selects_center(content.1, height))
                 && self.blit_single(source, &desc, content, dest, scale)?
             {
+                // Keep scratch for short switches between resizing and
+                // copying, but don't pin it indefinitely at native size.
+                if self.middle.is_some() {
+                    self.direct_frames += 1;
+                    if self.direct_frames == 60 {
+                        self.release_scratch();
+                    }
+                }
                 return Ok(self.output.0.clone());
             }
         }
+        self.direct_frames = 0;
         let (output, target_view, target) = &self.output;
         let extent = ((dest.right - dest.left).max(1) as u32, (dest.bottom - dest.top).max(1) as u32);
         // Render only a target-width window (rounded to a pixel pair). Pan by shifting
