@@ -877,7 +877,7 @@ impl Program {
 /// not the frame, so it stays the same from frame to frame until the display changes.
 pub struct Tonemap {
     program: Program,
-    curve: ID3D11Buffer,
+    curve: ColorConstants,
     values: [f32; 4],
     target: Option<(ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32))>,
 }
@@ -889,7 +889,7 @@ impl Tonemap {
     pub fn new(device: &ID3D11Device, display: Display) -> Result<Self> {
         static CODE: OnceLock<Bytecode> = OnceLock::new();
         let program = Program::new(device, &CODE, TONEMAP, &[s!("sdr")], &[])?;
-        Ok(Self { program, curve: constants(device, 16)?, values: curve(display), target: None })
+        Ok(Self { program, curve: ColorConstants::new(device)?, values: curve(display), target: None })
     }
 
     /// Takes on a new sdr white or peak from the next frame on, without recompiling anything.
@@ -906,7 +906,7 @@ impl Tonemap {
             self.target = Some((texture, view, size));
         }
         let (texture, view, _) = self.target.as_ref().expect("created");
-        self.program.draw(source, |c| upload(c, &self.curve, &self.values), &[(0, view, viewport(0, 0, size))])?;
+        self.program.draw(source, |c| self.curve.bind(c, self.values), &[(0, view, viewport(0, 0, size))])?;
         Ok(texture.clone())
     }
 }
@@ -918,7 +918,7 @@ impl Tonemap {
 pub struct Pq {
     program: Program,
     sampler: ID3D11SamplerState,
-    crop: ID3D11Buffer,
+    crop: ColorConstants,
     output: (u32, u32),
     targets: Vec<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11RenderTargetView)>,
     next: usize,
@@ -963,7 +963,7 @@ impl Pq {
             Ok(Self {
                 program,
                 sampler: sampler.ok_or(Error::from(E_FAIL))?,
-                crop: constants(device, 16)?,
+                crop: ColorConstants::new(device)?,
                 output,
                 targets,
                 next: 0,
@@ -1001,7 +1001,7 @@ impl Pq {
                 c.ClearRenderTargetView(luma, &[black, 0.0, 0.0, 0.0]);
                 c.ClearRenderTargetView(chroma, &[neutral, neutral, 0.0, 0.0]);
             }
-            upload(c, &self.crop, &crop);
+            self.crop.bind(c, crop);
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
         };
         self.program.draw(source, setup, &[(0, luma, at(1)), (1, chroma, at(2))])?;
@@ -1094,11 +1094,36 @@ fn constants(device: &ID3D11Device, bytes: u32) -> Result<ID3D11Buffer> {
     buffer.ok_or(Error::from(E_FAIL))
 }
 
-fn upload(c: &ID3D11DeviceContext, buffer: &ID3D11Buffer, values: &[f32]) {
-    unsafe {
-        c.UpdateSubresource(buffer, 0, None, values.as_ptr() as _, 0, 0);
-        c.PSSetConstantBuffers(0, Some(&[Some(buffer.clone())]));
+// The private buffer keeps its bytes between frames. The shared immediate
+// context need not keep its bindings, so always restore slot zero.
+struct ColorConstants {
+    buffer: ID3D11Buffer,
+    uploaded: Option<[u32; 4]>,
+}
+
+impl ColorConstants {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        Ok(Self { buffer: constants(device, 16)?, uploaded: None })
     }
+
+    fn bind(&mut self, c: &ID3D11DeviceContext, values: [f32; 4]) {
+        let bits = values.map(f32::to_bits);
+        if self.uploaded == Some(bits) {
+            bind_constants(c, &self.buffer);
+        } else {
+            upload(c, &self.buffer, &values);
+            self.uploaded = Some(bits);
+        }
+    }
+}
+
+fn bind_constants(c: &ID3D11DeviceContext, buffer: &ID3D11Buffer) {
+    unsafe { c.PSSetConstantBuffers(0, Some(&[Some(buffer.clone())])) };
+}
+
+fn upload(c: &ID3D11DeviceContext, buffer: &ID3D11Buffer, values: &[f32]) {
+    unsafe { c.UpdateSubresource(buffer, 0, None, values.as_ptr() as _, 0, 0) };
+    bind_constants(c, buffer);
 }
 
 fn view(device: &ID3D11Device, texture: &ID3D11Texture2D, format: DXGI_FORMAT) -> Result<ID3D11RenderTargetView> {

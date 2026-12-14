@@ -132,6 +132,24 @@ fn a_followed_display_matches_a_tonemap_built_for_it() {
 }
 
 #[test]
+fn unchanged_color_constants_are_rebound_after_another_draw() {
+    let gpu = warp();
+    let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();
+    let mut pq = Pq::new(&gpu.0, (2, 2), 2).unwrap();
+    let full = RECT { left: 0, top: 0, right: 2, bottom: 2 };
+    let grey = scrgb(&gpu.0, srgb_to_linear(128) * PANEL.sdr_white);
+    let white = upload(&gpu.0, (2, 2), DXGI_FORMAT_B8G8R8A8_UNORM, &[255; 16]);
+    for nits in [203.0, 203.0, 400.0, 400.0, 203.0] {
+        let sdr = tonemap.apply(&grey).unwrap();
+        assert!(read(&gpu, &sdr).0[1].abs_diff(128) <= 1);
+        let hdr = pq.convert(&white, (2, 2), full, Some(nits)).unwrap();
+        let (bytes, _) = read(&gpu, &hdr);
+        let luma = u16::from_le_bytes([bytes[0], bytes[1]]) as u32 >> 6;
+        assert!(luma.abs_diff(pq_code(nits)) <= 1, "{nits} nits gave luma {luma}");
+    }
+}
+
+#[test]
 fn pq_rejects_invalid_target_rings() {
     let (device, _) = warp();
     let error = |size, count| Pq::new(&device, size, count).err().map(|e| e.code());
