@@ -523,10 +523,12 @@ impl Scaler {
         let sx = content.0 as f32 / extent.0 as f32;
         let sy = content.1 as f32 / extent.1 as f32;
         let origin = if u32::from(self.middle_rows) < content.1 { first } else { 0 };
-        let visible = viewport(0, (first - origin) as i32, (width, rows));
+        let left = dest.left - shift;
+        let (start, columns) = horizontal_columns(left, width, target.0);
+        let visible = viewport(start, (first - origin) as i32, (columns, rows));
         let offset = -(origin as f32);
         let across = [shift as f32, offset, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
-        let down = [(dest.left - shift) as f32, dest.top as f32, sy, offset, 0.0, 1.0, content.1 as f32, taps(sy)];
+        let down = [left as f32, dest.top as f32, sy, offset, 0.0, 1.0, content.1 as f32, taps(sy)];
         self.program.draw(source, |c| upload(c, &self.pass, &across), &[(0, middle_view, visible)])?;
         let setup = |c: &ID3D11DeviceContext| unsafe {
             if !covers_target(dest, *target) {
@@ -684,6 +686,20 @@ fn scratch_rows(size: (u32, u32), source_width: u32, height: u32, target: u32) -
     } else {
         source
     }
+}
+
+// The vertical pass reads one scratch column per visible output column,
+// even for wide kernels. Clip the viewport, not the sampling origin or
+// allocation: panning must preserve both the filter phase and reuse.
+fn horizontal_columns(left: i32, width: u32, target: u32) -> (i32, u32) {
+    // Width and target fit a D3D11 texture. Keep a valid viewport even
+    // when the entire image is offscreen, including extreme offsets.
+    if left >= target as i32 || left <= -(width as i32) {
+        return (0, 1);
+    }
+    let start = (-left).max(0);
+    let end = (target as i32 - left).min(width as i32);
+    (start, (end - start) as u32)
 }
 
 // Find the absolute source rows that the vertical filter can read.
@@ -1158,6 +1174,23 @@ mod tests {
         }
         assert_eq!(Filter::Area.area_taps(1.125, DXGI_FORMAT_R16G16B16A16_FLOAT), 0.0);
         assert_eq!(Filter::Bicubic.area_taps(1.125, unorm), 0.0);
+    }
+
+    #[test]
+    fn horizontal_pass_only_shades_columns_the_vertical_pass_can_read() {
+        for (width, target) in [(1920, 1920), (1920, 1919), (1280, 1920)] {
+            for left in -(width as i32)..=target as i32 {
+                let (start, columns) = horizontal_columns(left, width, target);
+                let visible = ((left + width as i32).min(target as i32) - left.max(0)).max(0);
+                assert_eq!(columns, visible.max(1) as u32);
+                if visible > 0 {
+                    assert_eq!(left + start, left.max(0));
+                }
+            }
+        }
+        for left in [i32::MIN, i32::MAX] {
+            assert_eq!(horizontal_columns(left, 1920, 1920), (0, 1));
+        }
     }
 
     #[test]

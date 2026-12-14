@@ -616,7 +616,7 @@ fn an_overwide_resize_matches_the_visible_columns_of_the_full_image() {
         let mut full = Scaler::new(&gpu.0, filter, (23, 9), format).unwrap();
         let mut crop = Scaler::new(&gpu.0, filter, (9, 9), format).unwrap();
         let (image, pitch) = read(&gpu, &full.apply(&source, (31, 13), dest).unwrap());
-        for left in [-14, -7, 0, -18, 2, -23] {
+        for left in [-14, -7, 0, -18, 2, -23, 8, -22, 9, -1] {
             let frame = crop.apply(&source, (31, 13), RECT { left, right: left + 23, ..dest }).unwrap();
             let mut expected = Vec::new();
             for row in image.chunks_exact(pitch) {
