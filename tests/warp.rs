@@ -401,6 +401,22 @@ fn scratch_retires_on_pause_or_a_long_copy_run_and_resizing_resumes() {
 }
 
 #[test]
+fn reused_scratch_views_follow_new_sources_and_resize_after_release() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let mut scaler = Scaler::new(&gpu.0, Filter::Area, (4, 4), format).unwrap();
+    let full = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+    for (height, value) in [(12, 30), (12, 60), (16, 90), (16, 120), (12, 150)] {
+        let source = upload(&gpu.0, (12, height), format, &vec![value; 12 * height as usize * 4]);
+        let output = scaler.apply(&source, (12, height), full).unwrap();
+        check_pixels(&gpu, &output, 16, &[value; 64]);
+        if value == 90 {
+            assert!(scaler.release_scratch());
+        }
+    }
+}
+
+#[test]
 fn identity_reuses_the_output_without_overwriting_inputs_or_skipping_letterbox() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;

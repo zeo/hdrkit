@@ -12,7 +12,7 @@ With HDR on, the compositor hands you scRGB FP16: linear light where 1.0 is 80 n
 
 Tall portrait crops can use a shorter intermediate when it saves at least half the rows. Panning keeps the same allocation. If a later frame needs more rows without otherwise changing the intermediate size, the scaler expands once and uses full-height intermediates from then on.
 
-When capture pauses, `scaler.release_scratch()` drops the intermediate texture and its view without invalidating the current output. The next two-pass resize allocates scratch on demand. A run of 60 consecutive copies or single-pass frames also releases unused scratch. The driver may retain storage while submitted draws finish.
+When capture pauses, `scaler.release_scratch()` drops the intermediate texture and both views without invalidating the current output. The next two-pass resize allocates scratch on demand. A run of 60 consecutive copies or single-pass frames also releases unused scratch. The driver may retain storage while submitted draws finish.
 
 Shaders compile on first use with the `d3dcompiler_47.dll` that ships with Windows. The process reuses only the compiled bytes: one fullscreen vertex shader, plus separate pixel shaders for tonemapping, PQ and each filter. Each object still creates its own shaders and textures on the supplied device.
 

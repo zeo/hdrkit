@@ -439,7 +439,9 @@ pub struct Scaler {
     program: Program,
     pass: ID3D11Buffer,
     output: (ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32)),
-    middle: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    // Both views keep the private scratch texture alive. Never cache an
+    // external source view: capture pools must be free to recycle frames.
+    middle: Option<(ID3D11ShaderResourceView, ID3D11RenderTargetView)>,
     // A direct blit may retire the texture but keep its intended replacement
     // size. A later resize can still use the same few rows of slack.
     capacity: (u32, u32),
@@ -475,7 +477,7 @@ impl Scaler {
         })
     }
 
-    /// Drop the intermediate texture and its view when pausing capture.
+    /// Drop the intermediate texture and its views when pausing capture.
     /// Returns whether there was a texture to release. The current output
     /// stays valid; only a later two-pass resize needs to allocate again.
     pub fn release_scratch(&mut self) -> bool {
@@ -535,7 +537,7 @@ impl Scaler {
             };
             let texture = texture(&self.program.device, (capacity.0, height), DXGI_FORMAT_R16G16B16A16_FLOAT)?;
             let view = view(&self.program.device, &texture, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-            self.middle = Some((texture, view));
+            self.middle = Some((self.program.input_view(&texture)?, view));
             self.capacity = capacity;
             self.middle_rows = height as u16;
         }
@@ -557,7 +559,7 @@ impl Scaler {
             }
             upload(c, &self.pass, &down);
         };
-        self.program.draw(middle, setup, &[(0, target_view, viewport(dest.left, dest.top, extent))])?;
+        self.program.draw_view(middle.clone(), setup, &[(0, target_view, viewport(dest.left, dest.top, extent))])?;
         Ok(output.clone())
     }
 
@@ -844,9 +846,22 @@ impl Program {
         setup: impl FnOnce(&ID3D11DeviceContext),
         passes: &[(usize, &ID3D11RenderTargetView, D3D11_VIEWPORT)],
     ) -> Result<()> {
+        self.draw_view(self.input_view(source)?, setup, passes)
+    }
+
+    fn input_view(&self, source: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView> {
+        let mut input = None;
+        unsafe { self.device.CreateShaderResourceView(source, None, Some(&mut input))? };
+        input.ok_or(Error::from(E_FAIL))
+    }
+
+    fn draw_view(
+        &self,
+        input: ID3D11ShaderResourceView,
+        setup: impl FnOnce(&ID3D11DeviceContext),
+        passes: &[(usize, &ID3D11RenderTargetView, D3D11_VIEWPORT)],
+    ) -> Result<()> {
         unsafe {
-            let mut input = None;
-            self.device.CreateShaderResourceView(source, None, Some(&mut input))?;
             // encoders behind an IMFDXGIDeviceManager use the immediate context from their own threads
             let lock: ID3D11Multithread = self.context.cast()?;
             lock.Enter();
@@ -854,7 +869,7 @@ impl Program {
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.IASetInputLayout(None);
             c.VSSetShader(&self.vertex, None);
-            c.PSSetShaderResources(0, Some(&[input]));
+            c.PSSetShaderResources(0, Some(&[Some(input)]));
             c.RSSetState(None);
             c.OMSetBlendState(None, None, u32::MAX);
             setup(c);
