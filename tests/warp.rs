@@ -619,6 +619,8 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
     let crop = RECT { left: -2, top: 0, right: 6, bottom: 8 };
     let small = RECT { left: 2, top: 2, right: 4, bottom: 4 };
     let three_quarters = RECT { left: 1, top: 1, right: 7, bottom: 7 };
+    let hidden = RECT { left: 8, top: 0, right: 12, bottom: 4 };
+    let sliver = RECT { left: 7, right: 11, ..hidden };
     let mut query = None;
     let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_PIPELINE_STATISTICS, MiscFlags: 0 };
     unsafe { device.CreateQuery(&desc, Some(&mut query)).unwrap() };
@@ -652,6 +654,11 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
     };
     for (filter, format, content, dest, triangles) in [
         (Filter::Area, bgra, (8, 8), full, 0),
+        (Filter::Lanczos, fp16, (8, 8), hidden, 0),
+        (Filter::Bicubic, bgra, (8, 8), hidden, 0),
+        (Filter::Bilinear, bgra, (8, 8), hidden, 0),
+        (Filter::Lanczos, fp16, (8, 8), sliver, 2),
+        (Filter::Bilinear, bgra, (8, 8), sliver, 1),
         (Filter::Area, bgra, (4, 4), inset, 0),
         (Filter::Area, bgra, (8, 8), crop, 0),
         (Filter::Area, rgba, (8, 8), full, 1),
@@ -773,6 +780,44 @@ fn scratch_retires_on_pause_or_a_long_copy_run_and_resizing_resumes() {
     }
     assert_eq!(output, scaler.apply(&large, (12, 12), full).unwrap());
     check_pixels(&gpu, &output, 16, &[90; 64]);
+}
+
+#[test]
+fn offscreen_pans_clear_mutated_output_retire_scratch_and_resume() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let mut scaler = Scaler::new(&gpu.0, Filter::Lanczos, (4, 4), format).unwrap();
+    let source = upload(&gpu.0, (8, 8), format, &[180; 8 * 8 * 4]);
+    let invalid = staging_input(&gpu.0);
+    let fill = upload(&gpu.0, (4, 4), format, &[233; 64]);
+    let full = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+    let hidden = RECT { left: 0, top: -4, right: 4, bottom: 0 };
+    assert!(scaler.apply(&invalid, (4, 4), hidden).is_err());
+    let output = scaler.apply(&source, (8, 8), hidden).unwrap();
+    assert!(!scaler.release_scratch());
+    let black = [0, 0, 0, 255].repeat(16);
+    check_pixels(&gpu, &output, 16, &black);
+    for count in [59, 60] {
+        assert_eq!(scaler.apply(&source, (8, 8), full).unwrap(), output);
+        check_pixels(&gpu, &output, 16, &[180; 64]);
+        for i in 0..count {
+            unsafe { gpu.1.CopyResource(&output, &fill) };
+            let (left, top) = [(4, 0), (-4, 0), (0, 4), (0, -4)][i % 4];
+            let dest = RECT { left, top, right: left + 4, bottom: top + 4 };
+            assert_eq!(scaler.apply(&source, (8, 8), dest).unwrap(), output);
+            if i < 4 {
+                check_pixels(&gpu, &output, 16, &black);
+            }
+        }
+        assert_eq!(scaler.release_scratch(), count == 59);
+    }
+    let one_column = RECT { left: 3, right: 7, ..full };
+    let frame = scaler.apply(&source, (8, 8), one_column).unwrap();
+    let mut expected = black;
+    for row in expected.chunks_exact_mut(16) {
+        row[12..].fill(180);
+    }
+    check_pixels(&gpu, &frame, 16, &expected);
 }
 
 #[test]

@@ -528,6 +528,18 @@ impl Scaler {
         self.middle.take().is_some()
     }
 
+    // Keep scratch for short switches, but retire it after sustained
+    // copies, one-pass draws or pans that only need the black background.
+    fn finish_direct(&mut self) -> ID3D11Texture2D {
+        if self.middle.is_some() {
+            self.direct_frames += 1;
+            if self.direct_frames == 60 {
+                self.release_scratch();
+            }
+        }
+        self.output.0.clone()
+    }
+
     /// Scales the `content` region of `source` into `dest` of the output and returns the output,
     /// which the next call draws over.
     pub fn apply(&mut self, source: &ID3D11Texture2D, content: (u32, u32), dest: RECT) -> Result<ID3D11Texture2D> {
@@ -540,20 +552,32 @@ impl Scaler {
             if (scale.is_some() || self.filter.selects_center(content.1, height))
                 && self.blit_single(source, &desc, content, dest, scale)?
             {
-                // Keep scratch for short switches between resizing and
-                // copying, but don't pin it indefinitely at native size.
-                if self.middle.is_some() {
-                    self.direct_frames += 1;
-                    if self.direct_frames == 60 {
-                        self.release_scratch();
-                    }
-                }
-                return Ok(self.output.0.clone());
+                return Ok(self.finish_direct());
             }
         }
         // An unreadable resize must not replace a usable intermediate,
         // expand a compact crop or interrupt retirement after direct draws.
         let input = self.program.input_view(source)?;
+        // A valid viewport outside the target cannot contribute any
+        // samples. Still validate the source above and clear on every call:
+        // the caller may have modified the previously returned texture.
+        let (w, h) = self.output.2;
+        let outside = dest.right <= 0 || dest.bottom <= 0 || dest.left >= w as i32 || dest.top >= h as i32;
+        let bounded = |start: i32, end: i32| {
+            start >= D3D11_VIEWPORT_BOUNDS_MIN
+                && end <= D3D11_VIEWPORT_BOUNDS_MAX as i32
+                && start < end
+                && end.abs_diff(start) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+        };
+        if outside && bounded(dest.left, dest.right) && bounded(dest.top, dest.bottom) {
+            let lock = self.program.context_lock()?;
+            unsafe {
+                lock.Enter();
+                self.program.context.ClearRenderTargetView(&self.output.1, &[0.0, 0.0, 0.0, 1.0]);
+                lock.Leave();
+            }
+            return Ok(self.finish_direct());
+        }
         self.direct_frames = 0;
         let (output, target_view, target) = &self.output;
         let extent = ((dest.right - dest.left).max(1) as u32, (dest.bottom - dest.top).max(1) as u32);
