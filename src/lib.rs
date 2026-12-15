@@ -2,7 +2,7 @@
 //! scRGB frames to sRGB, write scRGB or sRGB frames as HDR10 P010, and resample with kernels that
 //! widen with the downscale ratio.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// Every D3D11 type in this crate's API comes from this version of `windows`. Callers on another
 /// version can pass interfaces across with `Interface::into_raw` and `from_raw`.
@@ -461,7 +461,7 @@ pub struct Scaler {
 
 impl Scaler {
     pub fn new(device: &ID3D11Device, filter: Filter, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
-        static CODE: [OnceLock<Bytecode>; 4] = [const { OnceLock::new() }; 4];
+        static CODE: [Compilation<Bytecode>; 4] = [const { Compilation::new() }; 4];
         let program = Program::new(
             device,
             &CODE[filter as usize],
@@ -797,11 +797,34 @@ fn cached<T>(slot: &OnceLock<T>, build: impl FnOnce() -> Result<T>) -> Result<&T
     Ok(slot.get_or_init(|| value))
 }
 
+// A cold shader build is expensive enough to wait for. Keep a separate
+// gate per program so different filters can compile in parallel after
+// sharing the vertex shader. Warm lookups never take the mutex.
+struct Compilation<T> {
+    code: OnceLock<T>,
+    gate: Mutex<()>,
+}
+
+impl<T> Compilation<T> {
+    const fn new() -> Self {
+        Self { code: OnceLock::new(), gate: Mutex::new(()) }
+    }
+
+    fn get(&self, compile: impl FnOnce() -> Result<T>) -> Result<&T> {
+        if let Some(value) = self.code.get() {
+            return Ok(value);
+        }
+        let _guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        // Recheck after waiting. Only a successful compilation fills the slot.
+        cached(&self.code, compile)
+    }
+}
+
 impl Bytecode {
     fn new(source: &str, entries: &[PCSTR], defines: &[(PCSTR, f32)]) -> Result<Self> {
         // The fullscreen triangle doesn't depend on a filter or a pixel shader.
-        static TRIANGLE: OnceLock<Box<[u8]>> = OnceLock::new();
-        let vertex = cached(&TRIANGLE, || {
+        static TRIANGLE: Compilation<Box<[u8]>> = Compilation::new();
+        let vertex = TRIANGLE.get(|| {
             let blob = unsafe { compile(VERTEX, s!("vs"), s!("vs_5_0"), &[D3D_SHADER_MACRO::default()])? };
             Ok(Box::from(bytes(&blob)))
         })?;
@@ -824,12 +847,12 @@ impl Bytecode {
 impl Program {
     fn new(
         device: &ID3D11Device,
-        cache: &OnceLock<Bytecode>,
+        cache: &Compilation<Bytecode>,
         source: &str,
         entries: &[PCSTR],
         defines: &[(PCSTR, f32)],
     ) -> Result<Self> {
-        let code = cached(cache, || Bytecode::new(source, entries, defines))?;
+        let code = cache.get(|| Bytecode::new(source, entries, defines))?;
         unsafe {
             let mut vs = None;
             device.CreateVertexShader(code.vertex, None, Some(&mut vs))?;
@@ -918,7 +941,7 @@ const KNEE: f32 = 0.8;
 
 impl Tonemap {
     pub fn new(device: &ID3D11Device, display: Display) -> Result<Self> {
-        static CODE: OnceLock<Bytecode> = OnceLock::new();
+        static CODE: Compilation<Bytecode> = Compilation::new();
         let program = Program::new(device, &CODE, TONEMAP, &[s!("sdr")], &[])?;
         Ok(Self { program, curve: DrawConstants::new(device)?, values: curve(display), target: None })
     }
@@ -998,7 +1021,7 @@ impl Pq {
         }
         let mut targets = Vec::new();
         targets.try_reserve_exact(count).map_err(|_| Error::from(E_OUTOFMEMORY))?;
-        static CODE: OnceLock<Bytecode> = OnceLock::new();
+        static CODE: Compilation<Bytecode> = Compilation::new();
         let program = Program::new(device, &CODE, PQ, &[s!("luma"), s!("chroma")], &[])?;
         unsafe {
             let mut sampler = None;
@@ -1284,6 +1307,33 @@ mod tests {
         assert!(cached(&slot, || Err(Error::from(E_FAIL))).is_err());
         assert_eq!(*cached(&slot, || Ok(42)).unwrap(), 42);
         assert_eq!(*cached(&slot, || panic!("duplicate lookup")).unwrap(), 42);
+    }
+
+    #[test]
+    fn concurrent_cold_starts_share_one_successful_compilation_after_a_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+
+        let slot = Compilation::new();
+        assert!(slot.get(|| Err(Error::from(E_FAIL))).is_err());
+        let builds = AtomicUsize::new(0);
+        let start = Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    start.wait();
+                    let code = slot
+                        .get(|| {
+                            builds.fetch_add(1, Ordering::Relaxed);
+                            Bytecode::new(TONEMAP, &[s!("sdr")], &[])
+                        })
+                        .unwrap();
+                    assert_eq!(code.pixels.len(), 1);
+                });
+            }
+        });
+        assert_eq!(builds.into_inner(), 1);
+        assert!(slot.get(|| panic!("warm lookup recompiled")).is_ok());
     }
 
     #[test]

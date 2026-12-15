@@ -18,7 +18,7 @@ When capture pauses, `scaler.release_scratch()` drops the intermediate texture a
 
 If you keep both converters across long output-mode switches, call `pq.release_targets()` when leaving HDR or `tonemap.release_target()` when leaving SDR. Both retain their shaders. At 3840×2160 the tightly packed payload is 24,883,200 bytes per P010 target and 33,177,600 bytes for BGRA. Encoder-held textures remain valid and still take space. Resuming allocates one target per call until the original ring is full, so skip this tradeoff for rapid switches or when you need allocation-free resume.
 
-Shaders compile on first use with the `d3dcompiler_47.dll` that ships with Windows. The process reuses only the compiled bytes: one fullscreen vertex shader, plus separate pixel shaders for tonemapping, PQ and each filter. Each object still creates its own shaders and textures on the supplied device.
+Shaders compile on first use with the `d3dcompiler_47.dll` that ships with Windows. The process reuses only the compiled bytes: one fullscreen vertex shader, plus separate pixel shaders for tonemapping, PQ and each filter. Concurrent first users share one successful compilation per program. Failed builds can retry; each object still creates its own shaders and textures on the supplied device.
 
 ## use
 
