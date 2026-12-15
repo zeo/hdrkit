@@ -377,9 +377,9 @@ pub enum Filter {
 
 impl Filter {
     pub fn named(name: &str) -> Option<Self> {
-        [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos]
+        [("Bilinear", Self::Bilinear), ("Area", Self::Area), ("Bicubic", Self::Bicubic), ("Lanczos", Self::Lanczos)]
             .into_iter()
-            .find(|f| format!("{f:?}").eq_ignore_ascii_case(name))
+            .find_map(|(label, filter)| label.eq_ignore_ascii_case(name).then_some(filter))
     }
 
     // With an odd integer step, (pixel + 0.5) * step is a texel center.
@@ -1244,6 +1244,19 @@ fn rolloff(display: Display) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_names_are_exact_except_for_ascii_case() {
+        for filter in [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos] {
+            let name = format!("{filter:?}");
+            assert_eq!(Filter::named(&name), Some(filter));
+            assert_eq!(Filter::named(&name.to_ascii_lowercase()), Some(filter));
+            assert_eq!(Filter::named(&name.to_ascii_uppercase()), Some(filter));
+        }
+        for name in ["", " Area", "area ", "Lanczoſ", "bicubic\0", "nearest"] {
+            assert_eq!(Filter::named(name), None);
+        }
+    }
 
     #[test]
     fn failed_lookups_retry_and_a_success_is_reused() {
