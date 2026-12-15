@@ -207,6 +207,8 @@ cbuffer Crop : register(b0) {
     float shift;
     // nits for sdr white when the frame holds sRGB values, 0 when it holds scRGB
     float white;
+    // The sampler only knows the whole texture, not the active region.
+    float2 lastCenter;
 };
 
 static const float3x3 BT709_TO_BT2020 = {
@@ -216,7 +218,7 @@ static const float3x3 BT709_TO_BT2020 = {
 };
 
 float3 pq(float2 uv) {
-    float3 c = frame.SampleLevel(bilinear, uv * scale, 0).rgb;
+    float3 c = frame.SampleLevel(bilinear, min(uv * scale, lastCenter), 0).rgb;
     if (white > 0) {
         c = saturate(c);
         c = (c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)) * white / 80;
@@ -1029,7 +1031,7 @@ fn pq_target(device: &ID3D11Device, output: (u32, u32)) -> Result<PqTarget> {
 pub struct Pq {
     program: Program,
     sampler: ID3D11SamplerState,
-    crop: DrawConstants<4>,
+    crop: DrawConstants<8>,
     output: (u32, u32),
     targets: Vec<PqTarget>,
     count: usize,
@@ -1103,8 +1105,19 @@ impl Pq {
         let size = size(source);
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
         let width = (dest.right - dest.left).max(2) as f32;
-        let crop =
-            [content.0 as f32 / size.0 as f32, content.1 as f32 / size.1 as f32, 0.5 / width, sdr_white.unwrap_or(0.0)];
+        // Upscaling an active subregion can place a sample between its
+        // final texel and padding. Keep normal sampler clamping on full axes.
+        let last = |active, total| if active == total { 1.0 } else { (active as f32 - 0.5) / total as f32 };
+        let crop = [
+            content.0 as f32 / size.0 as f32,
+            content.1 as f32 / size.1 as f32,
+            0.5 / width,
+            sdr_white.unwrap_or(0.0),
+            last(content.0, size.0),
+            last(content.1, size.1),
+            0.0,
+            0.0,
+        ];
         if self.next == self.targets.len() {
             self.targets.push(pq_target(&self.program.device, self.output)?);
         }

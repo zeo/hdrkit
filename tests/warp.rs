@@ -337,6 +337,36 @@ fn pq_places_srgb_white_at_the_given_nits() {
 }
 
 #[test]
+fn pq_upscales_padded_content_like_a_tightly_cropped_source_on_both_planes() {
+    let gpu = warp();
+    let mut pq = Pq::new(&gpu.0, (8, 8), 1).unwrap();
+    let full = RECT { left: 0, top: 0, right: 8, bottom: 8 };
+    for (format, white) in [(DXGI_FORMAT_R8G8B8A8_UNORM, Some(203.0)), (DXGI_FORMAT_R16G16B16A16_FLOAT, None)] {
+        let source = |w, h| {
+            let mut pixels = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let color = if x < 2 && y < 2 { [32 + x * 64, 32 + y * 96, 24, 255] } else { [0, 0, 255, 255] };
+                    if white.is_some() {
+                        pixels.extend(color.map(|c| c as u8));
+                    } else {
+                        pixels.extend(color.into_iter().flat_map(|c| half(c as f32 / 64.0).to_le_bytes()));
+                    }
+                }
+            }
+            upload(&gpu.0, (w, h), format, &pixels)
+        };
+        let reference = pq.convert(&source(2, 2), (2, 2), full, white).unwrap();
+        let (bytes, pitch) = read(&gpu, &reference);
+        let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..16]).copied().collect();
+        for (w, h) in [(4, 2), (2, 4), (4, 4), (2, 2)] {
+            let frame = pq.convert(&source(w, h), (2, 2), full, white).unwrap();
+            check_pixels(&gpu, &frame, 16, &expected);
+        }
+    }
+}
+
+#[test]
 fn pq_clears_letterbox_bars_when_a_full_target_is_reused() {
     let gpu = warp();
     let mut pq = Pq::new(&gpu.0, (8, 4), 2).unwrap();
