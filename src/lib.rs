@@ -920,6 +920,13 @@ impl Tonemap {
         self.values = curve(display);
     }
 
+    /// Release the cached BGRA target when switching away from SDR output.
+    /// Returns whether a target existed. Previously returned textures remain
+    /// valid; the next `apply` allocates a new target.
+    pub fn release_target(&mut self) -> bool {
+        self.target.take().is_some()
+    }
+
     /// Returns a BGRA texture the size of `source`, which the next call draws over.
     pub fn apply(&mut self, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         let size = size(source);
@@ -934,6 +941,16 @@ impl Tonemap {
     }
 }
 
+type PqTarget = (ID3D11Texture2D, ID3D11RenderTargetView, ID3D11RenderTargetView);
+
+fn pq_target(device: &ID3D11Device, output: (u32, u32)) -> Result<PqTarget> {
+    let texture = texture(device, output, DXGI_FORMAT_P010)?;
+    // The view format picks the plane: 16-bit luma, then 16-bit pairs at half size.
+    let luma = view(device, &texture, DXGI_FORMAT_R16_UNORM)?;
+    let chroma = view(device, &texture, DXGI_FORMAT_R16G16_UNORM)?;
+    Ok((texture, luma, chroma))
+}
+
 /// Writes scRGB FP16 frames, or sRGB ones at a given sdr white, straight into P010 as hdr10: bt.2020
 /// primaries, the PQ curve in absolute nits, limited range. Video processors are free to refuse PQ
 /// output (NVIDIA's does), so the color math and the scaling happen here. `count` targets rotate, so
@@ -943,7 +960,8 @@ pub struct Pq {
     sampler: ID3D11SamplerState,
     crop: DrawConstants<4>,
     output: (u32, u32),
-    targets: Vec<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11RenderTargetView)>,
+    targets: Vec<PqTarget>,
+    count: usize,
     next: usize,
 }
 
@@ -977,11 +995,7 @@ impl Pq {
                 Some(&mut sampler),
             )?;
             for _ in 0..count {
-                let texture = texture(device, output, DXGI_FORMAT_P010)?;
-                // the view format picks the plane: 16 bit luma, then 16 bit pairs of half size chroma
-                let luma = view(device, &texture, DXGI_FORMAT_R16_UNORM)?;
-                let chroma = view(device, &texture, DXGI_FORMAT_R16G16_UNORM)?;
-                targets.push((texture, luma, chroma));
+                targets.push(pq_target(device, output)?);
             }
             Ok(Self {
                 program,
@@ -989,9 +1003,21 @@ impl Pq {
                 crop: DrawConstants::new(device)?,
                 output,
                 targets,
+                count,
                 next: 0,
             })
         }
+    }
+
+    /// Release the P010 ring when switching away from HDR output. Returns
+    /// the number of targets removed. Encoder-held textures stay valid.
+    /// Subsequent `convert` calls allocate one target per frame until the
+    /// original ring size is restored, and can fail if allocation fails.
+    pub fn release_targets(&mut self) -> usize {
+        let released = self.targets.len();
+        self.targets.clear();
+        self.next = 0;
+        released
     }
 
     /// Scales the `content` region of `source` into `dest` (even pixels) of the next target, black around it.
@@ -1008,8 +1034,11 @@ impl Pq {
         let width = (dest.right - dest.left).max(2) as f32;
         let crop =
             [content.0 as f32 / size.0 as f32, content.1 as f32 / size.1 as f32, 0.5 / width, sdr_white.unwrap_or(0.0)];
+        if self.next == self.targets.len() {
+            self.targets.push(pq_target(&self.program.device, self.output)?);
+        }
         let (texture, luma, chroma) = &self.targets[self.next];
-        self.next = (self.next + 1) % self.targets.len();
+        self.next = (self.next + 1) % self.count;
         let at = |divisor: i32| {
             let corner = (dest.left / divisor, dest.top / divisor);
             let extent = ((dest.right - dest.left) / divisor, (dest.bottom - dest.top) / divisor);

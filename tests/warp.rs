@@ -150,6 +150,47 @@ fn unchanged_color_constants_are_rebound_after_another_draw() {
 }
 
 #[test]
+fn switching_outputs_can_release_inactive_targets_without_recycling_held_frames() {
+    let gpu = warp();
+    let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();
+    let mut pq = Pq::new(&gpu.0, (2, 2), 3).unwrap();
+    let full = RECT { left: 0, top: 0, right: 2, bottom: 2 };
+    let grey = scrgb(&gpu.0, 100.0);
+    let white = upload(&gpu.0, (2, 2), DXGI_FORMAT_B8G8R8A8_UNORM, &[255; 16]);
+    let snapshot = |texture: &ID3D11Texture2D, row: usize| {
+        let (bytes, pitch) = read(&gpu, texture);
+        bytes.chunks_exact(pitch).flat_map(|line| &line[..row]).copied().collect::<Vec<_>>()
+    };
+
+    let held_hdr = pq.convert(&grey, (2, 2), full, None).unwrap();
+    let hdr = snapshot(&held_hdr, 4);
+    assert_eq!(pq.release_targets(), 3);
+    assert_eq!(pq.release_targets(), 0);
+    assert!(!tonemap.release_target());
+    let held_sdr = tonemap.apply(&grey).unwrap();
+    let sdr = snapshot(&held_sdr, 8);
+    assert!(tonemap.release_target());
+    assert!(!tonemap.release_target());
+
+    let first = pq.convert(&white, (2, 2), full, Some(203.0)).unwrap();
+    assert_ne!(first, held_hdr);
+    let second = pq.convert(&grey, (2, 2), full, None).unwrap();
+    check_pixels(&gpu, &second, 4, &hdr);
+    let third = pq.convert(&grey, (2, 2), full, None).unwrap();
+    assert!(first != second && first != third && second != third);
+    assert_eq!(first, pq.convert(&grey, (2, 2), full, None).unwrap());
+    assert_eq!(pq.release_targets(), 3);
+    pq.convert(&white, (2, 2), full, Some(203.0)).unwrap();
+    assert_eq!(pq.release_targets(), 1);
+    let resumed = tonemap.apply(&grey).unwrap();
+    assert_ne!(resumed, held_sdr);
+    check_pixels(&gpu, &resumed, 8, &sdr);
+    tonemap.apply(&scrgb(&gpu.0, 1000.0)).unwrap();
+    check_pixels(&gpu, &held_sdr, 8, &sdr);
+    check_pixels(&gpu, &held_hdr, 4, &hdr);
+}
+
+#[test]
 fn pq_rejects_invalid_target_rings() {
     let (device, _) = warp();
     let error = |size, count| Pq::new(&device, size, count).err().map(|e| e.code());
