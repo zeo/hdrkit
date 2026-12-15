@@ -644,12 +644,10 @@ impl Scaler {
     /// above 16384 return `E_INVALIDARG` without drawing.
     pub fn apply(&mut self, source: &ID3D11Texture2D, content: (u32, u32), dest: RECT) -> Result<ID3D11Texture2D> {
         let extent = scaler_extent(dest)?;
-        let (w, h) = self.output.2;
-        let outside = dest.right <= 0 || dest.bottom <= 0 || dest.left >= w as i32 || dest.top >= h as i32;
         // A minimized or thin letterbox can round down to zero. Like an
         // offscreen pan, validate the input and clear every time: the caller
         // may have modified the previous output. Never synthesize a strip.
-        if outside || extent.0 == 0 || extent.1 == 0 {
+        if outside_target(dest, self.output.2) || extent.0 == 0 || extent.1 == 0 {
             self.program.input_view(source)?;
             let lock = self.program.context_lock()?;
             unsafe {
@@ -1265,6 +1263,7 @@ impl Pq {
     /// `sdr_white` marks the source as sRGB and places its white at that many nits.
     /// Negative origins and partial clipping are allowed. A destination smaller
     /// than 2x2 or outside D3D11 viewport bounds returns `E_INVALIDARG`.
+    /// A fully clipped destination clears both planes without drawing.
     /// Only successful conversions advance the ring.
     pub fn convert(
         &mut self,
@@ -1274,21 +1273,6 @@ impl Pq {
         sdr_white: Option<f32>,
     ) -> Result<ID3D11Texture2D> {
         let (width, height) = pq_extent(dest)?;
-        let size = size(source);
-        let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
-        // Upscaling an active subregion can place a sample between its
-        // final texel and padding. Keep normal sampler clamping on full axes.
-        let last = |active, total| if active == total { 1.0 } else { (active as f32 - 0.5) / total as f32 };
-        let crop = [
-            content.0 as f32 / size.0 as f32,
-            content.1 as f32 / size.1 as f32,
-            0.5 / width as f32,
-            sdr_white.unwrap_or(0.0),
-            last(content.0, size.0),
-            last(content.1, size.1),
-            0.0,
-            0.0,
-        ];
         // An unreadable source must neither refill a released ring nor
         // consume an in-flight slot that protects an encoder-held frame.
         let input = self.program.input_view(source)?;
@@ -1296,24 +1280,54 @@ impl Pq {
             self.targets.push(pq_target(&self.program.device, self.output)?);
         }
         let (texture, luma, chroma) = &self.targets[self.next];
-        let at = |divisor: i32| {
-            let corner = (dest.left / divisor, dest.top / divisor);
-            let extent = (width / divisor, height / divisor);
-            viewport(corner.0, corner.1, (extent.0 as u32, extent.1 as u32))
+        let clear = |c: &ID3D11DeviceContext| unsafe {
+            let black = 64.0 * 64.0 / 65535.0;
+            let neutral = 512.0 * 64.0 / 65535.0;
+            c.ClearRenderTargetView(luma, &[black, 0.0, 0.0, 0.0]);
+            c.ClearRenderTargetView(chroma, &[neutral, neutral, 0.0, 0.0]);
         };
-        let setup = |c: &ID3D11DeviceContext| unsafe {
-            // The target is even. Halving a nonpositive origin rounds toward
-            // zero, so a covering luma viewport also covers the chroma plane.
-            if !covers_target(dest, self.output) {
-                let black = 64.0 * 64.0 / 65535.0;
-                let neutral = 512.0 * 64.0 / 65535.0;
-                c.ClearRenderTargetView(luma, &[black, 0.0, 0.0, 0.0]);
-                c.ClearRenderTargetView(chroma, &[neutral, neutral, 0.0, 0.0]);
+        // Halving a nonpositive far edge still misses the origin.
+        // On the other side the even output edge halves exactly, so a
+        // fully clipped luma rectangle also misses the chroma plane.
+        if outside_target(dest, self.output) {
+            let lock = self.program.context_lock()?;
+            unsafe {
+                lock.Enter();
+                clear(&self.program.context);
+                lock.Leave();
             }
-            self.crop.bind(c, crop);
-            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-        };
-        self.program.draw_view(input, setup, &[(0, luma, at(1)), (1, chroma, at(2))])?;
+        } else {
+            let size = size(source);
+            let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
+            // Upscaling an active subregion can place a sample between its
+            // final texel and padding. Keep normal sampler clamping on full axes.
+            let last = |active, total| if active == total { 1.0 } else { (active as f32 - 0.5) / total as f32 };
+            let crop = [
+                content.0 as f32 / size.0 as f32,
+                content.1 as f32 / size.1 as f32,
+                0.5 / width as f32,
+                sdr_white.unwrap_or(0.0),
+                last(content.0, size.0),
+                last(content.1, size.1),
+                0.0,
+                0.0,
+            ];
+            let at = |divisor: i32| {
+                let corner = (dest.left / divisor, dest.top / divisor);
+                let extent = (width / divisor, height / divisor);
+                viewport(corner.0, corner.1, (extent.0 as u32, extent.1 as u32))
+            };
+            let setup = |c: &ID3D11DeviceContext| unsafe {
+                // The target is even. Halving a nonpositive origin rounds toward
+                // zero, so a covering luma viewport also covers the chroma plane.
+                if !covers_target(dest, self.output) {
+                    clear(c);
+                }
+                self.crop.bind(c, crop);
+                c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            };
+            self.program.draw_view(input, setup, &[(0, luma, at(1)), (1, chroma, at(2))])?;
+        }
         self.next = (self.next + 1) % self.count;
         Ok(texture.clone())
     }
@@ -1346,6 +1360,10 @@ fn description(texture: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
 fn size(texture: &ID3D11Texture2D) -> (u32, u32) {
     let desc = description(texture);
     (desc.Width, desc.Height)
+}
+
+fn outside_target(dest: RECT, target: (u32, u32)) -> bool {
+    dest.right <= 0 || dest.bottom <= 0 || dest.left >= target.0 as i32 || dest.top >= target.1 as i32
 }
 
 // A clipped viewport can still write every pixel. Keep clearing for padding,

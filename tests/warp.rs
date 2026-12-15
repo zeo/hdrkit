@@ -698,6 +698,58 @@ fn pq_upscales_padded_content_like_a_tightly_cropped_source_on_both_planes() {
 }
 
 #[test]
+fn offscreen_pq_frames_clear_both_planes_and_respect_held_slots() {
+    let gpu = warp();
+    let mut pq = Pq::new(&gpu.0, (8, 4), 3).unwrap();
+    let full = RECT { left: 0, top: 0, right: 8, bottom: 4 };
+    let hidden = [
+        RECT { left: -3, right: 0, ..full },
+        RECT { left: 8, right: 11, ..full },
+        RECT { top: -3, bottom: 0, ..full },
+        RECT { top: 4, bottom: 7, ..full },
+    ];
+    let red = upload(&gpu.0, (2, 2), DXGI_FORMAT_R8G8B8A8_UNORM, &[255, 0, 0, 255].repeat(4));
+    let invalid = staging_input(&gpu.0);
+    let convert = |pq: &mut Pq, dest| pq.convert(&red, (2, 2), dest, Some(203.0)).unwrap();
+    let reject = |pq: &mut Pq| assert!(pq.convert(&invalid, (2, 2), hidden[0], None).is_err());
+    let black = [(64u16 << 6).to_le_bytes().repeat(32), (512u16 << 6).to_le_bytes().repeat(16)].concat();
+    assert_eq!(pq.release_targets(), 3);
+    reject(&mut pq);
+    assert_eq!(pq.release_targets(), 0);
+    let first = convert(&mut pq, full);
+    let (bytes, pitch) = read(&gpu, &first);
+    let original: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..16]).copied().collect();
+    reject(&mut pq);
+    let second = convert(&mut pq, hidden[0]);
+    let third = convert(&mut pq, hidden[1]);
+    assert!(first != second && second != third && first != third);
+    check_pixels(&gpu, &first, 16, &original);
+    check_pixels(&gpu, &second, 16, &black);
+    check_pixels(&gpu, &third, 16, &black);
+    // Refill each slot with non-neutral chroma before clearing it again.
+    for dest in hidden {
+        for slot in [&first, &second, &third] {
+            assert_eq!(&convert(&mut pq, full), slot);
+            check_pixels(&gpu, slot, 16, &original);
+        }
+        reject(&mut pq);
+        for slot in [&first, &second, &third] {
+            assert_eq!(&convert(&mut pq, dest), slot);
+            check_pixels(&gpu, slot, 16, &black);
+        }
+    }
+    // A one-column sliver still covers the last chroma pair.
+    let mut expected = black;
+    for y in 0..6 {
+        let start = 16 * y + if y < 4 { 14 } else { 12 };
+        let end = 16 * (y + 1);
+        expected[start..end].copy_from_slice(&original[start..end]);
+    }
+    let frame = convert(&mut pq, RECT { left: 7, right: 11, ..full });
+    check_pixels(&gpu, &frame, 16, &expected);
+}
+
+#[test]
 fn pq_clears_letterbox_bars_when_a_full_target_is_reused() {
     let gpu = warp();
     let mut pq = Pq::new(&gpu.0, (8, 4), 2).unwrap();
@@ -757,7 +809,7 @@ fn restarted_scalers_use_their_own_device_and_filter() {
 }
 
 #[test]
-fn scaler_submits_only_the_required_fullscreen_triangles() {
+fn scaler_and_pq_submit_only_the_required_fullscreen_triangles() {
     use hdrkit::windows::core::Interface;
     use hdrkit::windows::Win32::Foundation::S_OK;
 
@@ -780,9 +832,9 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
     let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_PIPELINE_STATISTICS, MiscFlags: 0 };
     unsafe { device.CreateQuery(&desc, Some(&mut query)).unwrap() };
     let query = query.unwrap();
-    let draws = |scaler: &mut Scaler, input: &ID3D11Texture2D, content, dest| {
+    let triangles = |draw: &mut dyn FnMut() -> ID3D11Texture2D| {
         unsafe { context.Begin(&query) };
-        let output = scaler.apply(input, content, dest).unwrap();
+        let output = draw();
         unsafe { context.End(&query) };
         read(&gpu, &output);
         let mut stats = D3D11_QUERY_DATA_PIPELINE_STATISTICS::default();
@@ -806,6 +858,13 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
             std::thread::yield_now();
         }
         stats.IAPrimitives
+    };
+    let mut pq = Pq::new(device, (8, 8), 2).unwrap();
+    for (dest, count) in [(full, 2), (hidden, 0), (sliver, 2), (hidden, 0), (inset, 2)] {
+        assert_eq!(triangles(&mut || pq.convert(&source, (8, 8), dest, Some(203.0)).unwrap()), count);
+    }
+    let draws = |scaler: &mut Scaler, input: &ID3D11Texture2D, content, dest| {
+        triangles(&mut || scaler.apply(input, content, dest).unwrap())
     };
     for (filter, format, content, dest, triangles) in [
         (Filter::Area, bgra, (8, 8), full, 0),
