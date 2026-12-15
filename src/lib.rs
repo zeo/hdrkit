@@ -521,7 +521,10 @@ impl Scaler {
     /// Drop the intermediate texture and its views when pausing capture.
     /// Returns whether there was a texture to release. The current output
     /// stays valid; only a later two-pass resize needs to allocate again.
+    /// A resumed portrait crop can use a compact window even if an earlier
+    /// stretch needed all source rows.
     pub fn release_scratch(&mut self) -> bool {
+        self.expanded = false;
         self.middle.take().is_some()
     }
 
@@ -569,7 +572,7 @@ impl Scaler {
         let (first, rows) = horizontal_rows(content.1, dest, target.1);
         if self.middle.is_some() && self.capacity == capacity && rows > u32::from(self.middle_rows) {
             // A stretch or a wider source can outgrow the window. Retire
-            // it first and expand only once, even across repeated switches.
+            // it first and expand only once until scratch is released.
             self.middle = None;
             self.expanded = true;
         }

@@ -1139,11 +1139,18 @@ fn a_tall_crop_keeps_its_fractional_phase_and_can_expand_for_a_stretch() {
                 .collect();
             check_pixels(&gpu, &frame, stride, &expected);
         }
+        let resume: Vec<_> =
+            image.chunks_exact(pitch).skip(183).take(30).flat_map(|row| row[..stride].iter().copied()).collect();
         let (image, pitch) = read(&gpu, &full.apply(&source, size, stretch).unwrap());
         let expected: Vec<_> =
             image.chunks_exact(pitch).take(30).flat_map(|row| row[..stride].iter().copied()).collect();
         let frame = crop.apply(&source, size, stretch).unwrap();
         check_pixels(&gpu, &frame, stride, &expected);
+        assert!(crop.release_scratch());
+        let resumed = crop.apply(&source, size, RECT { top: -183, bottom: 217, ..tall }).unwrap();
+        check_pixels(&gpu, &resumed, stride, &resume);
+        let stretched_again = crop.apply(&source, size, stretch).unwrap();
+        check_pixels(&gpu, &stretched_again, stride, &expected);
     }
 }
 
