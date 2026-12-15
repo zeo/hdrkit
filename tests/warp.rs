@@ -814,7 +814,7 @@ fn offscreen_pans_clear_mutated_output_retire_scratch_and_resume() {
     let one_column = RECT { left: 3, right: 7, ..full };
     let frame = scaler.apply(&source, (8, 8), one_column).unwrap();
     let mut expected = black;
-    for row in expected.chunks_exact_mut(16) {
+    for row in expected.as_chunks_mut::<16>().0 {
         row[12..].fill(180);
     }
     check_pixels(&gpu, &frame, 16, &expected);
