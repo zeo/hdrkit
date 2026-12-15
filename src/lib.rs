@@ -418,7 +418,13 @@ impl Scaler {
     pub fn new(device: &ID3D11Device, filter: Filter, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
         let program = Program::new(device, program_code(RESAMPLE_PROGRAM + filter as usize)?)?;
         // Reject an unusable size or format now, but allocate the output on
-        // first use: without an output pointer D3D11 only validates the description.
+        // first use: without an output pointer D3D11 only validates the
+        // description. That check skips the feature level's size limit, which
+        // is 16384 for every level that runs these shaders.
+        let limit = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+        if size.0 > limit || size.1 > limit {
+            return Err(Error::new(E_INVALIDARG, "Scaler output is larger than 16384 pixels"));
+        }
         unsafe { device.CreateTexture2D(&texture_desc(size, format), None, None)? };
         Ok(Self {
             filter,
