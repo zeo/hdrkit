@@ -401,6 +401,24 @@ fn scratch_retires_on_pause_or_a_long_copy_run_and_resizing_resumes() {
 }
 
 #[test]
+fn single_pass_constants_survive_rebinding_and_reload_after_two_pass_draws() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let full = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+    let mut scaler = Scaler::new(&gpu.0, Filter::Area, (4, 4), format).unwrap();
+    let pixels: Vec<_> = (0..64u8).flat_map(|i| [i, 255 - i, i * 2, i * 4]).collect();
+    let small = upload(&gpu.0, (8, 8), format, &pixels);
+    let large = upload(&gpu.0, (12, 12), format, &[90; 12 * 12 * 4]);
+    let first = scaler.apply(&small, (8, 8), full).unwrap();
+    let (bytes, pitch) = read(&gpu, &first);
+    let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..16]).copied().collect();
+    unsafe { gpu.1.ClearState() };
+    check_pixels(&gpu, &scaler.apply(&small, (8, 8), full).unwrap(), 16, &expected);
+    check_pixels(&gpu, &scaler.apply(&large, (12, 12), full).unwrap(), 16, &[90; 64]);
+    check_pixels(&gpu, &scaler.apply(&small, (8, 8), full).unwrap(), 16, &expected);
+}
+
+#[test]
 fn reused_scratch_views_follow_new_sources_and_resize_after_release() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;

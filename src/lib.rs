@@ -437,7 +437,7 @@ pub struct Scaler {
     filter: Filter,
     format: DXGI_FORMAT,
     program: Program,
-    pass: ID3D11Buffer,
+    pass: DrawConstants<8>,
     output: (ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32)),
     // Both views keep the private scratch texture alive. Never cache an
     // external source view: capture pools must be free to recycle frames.
@@ -467,7 +467,7 @@ impl Scaler {
             filter,
             format,
             program,
-            pass: constants(device, 32)?,
+            pass: DrawConstants::new(device)?,
             output: (texture, view, size),
             middle: None,
             capacity: (0, 0),
@@ -552,12 +552,12 @@ impl Scaler {
         let offset = -(origin as f32);
         let across = [shift as f32, offset, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
         let down = [left as f32, dest.top as f32, sy, offset, 0.0, 1.0, content.1 as f32, taps(sy)];
-        self.program.draw(source, |c| upload(c, &self.pass, &across), &[(0, middle_view, visible)])?;
+        self.program.draw(source, |c| self.pass.overwrite(c, &across), &[(0, middle_view, visible)])?;
         let setup = |c: &ID3D11DeviceContext| unsafe {
             if !covers_target(dest, *target) {
                 c.ClearRenderTargetView(target_view, &[0.0, 0.0, 0.0, 1.0]);
             }
-            upload(c, &self.pass, &down);
+            self.pass.overwrite(c, &down);
         };
         self.program.draw_view(middle.clone(), setup, &[(0, target_view, viewport(dest.left, dest.top, extent))])?;
         Ok(output.clone())
@@ -635,7 +635,7 @@ impl Scaler {
                     values[0] += 0.5;
                     values[1] += 0.5;
                 }
-                upload(c, &self.pass, &values);
+                self.pass.bind(c, values);
             };
             let dest_view = viewport(dest.left, dest.top, (width, height));
             self.program.draw(source, setup, &[(0, view, dest_view)])?;
@@ -900,7 +900,7 @@ impl Program {
 /// not the frame, so it stays the same from frame to frame until the display changes.
 pub struct Tonemap {
     program: Program,
-    curve: ColorConstants,
+    curve: DrawConstants<4>,
     values: [f32; 4],
     target: Option<(ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32))>,
 }
@@ -912,7 +912,7 @@ impl Tonemap {
     pub fn new(device: &ID3D11Device, display: Display) -> Result<Self> {
         static CODE: OnceLock<Bytecode> = OnceLock::new();
         let program = Program::new(device, &CODE, TONEMAP, &[s!("sdr")], &[])?;
-        Ok(Self { program, curve: ColorConstants::new(device)?, values: curve(display), target: None })
+        Ok(Self { program, curve: DrawConstants::new(device)?, values: curve(display), target: None })
     }
 
     /// Takes on a new sdr white or peak from the next frame on, without recompiling anything.
@@ -941,7 +941,7 @@ impl Tonemap {
 pub struct Pq {
     program: Program,
     sampler: ID3D11SamplerState,
-    crop: ColorConstants,
+    crop: DrawConstants<4>,
     output: (u32, u32),
     targets: Vec<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11RenderTargetView)>,
     next: usize,
@@ -986,7 +986,7 @@ impl Pq {
             Ok(Self {
                 program,
                 sampler: sampler.ok_or(Error::from(E_FAIL))?,
-                crop: ColorConstants::new(device)?,
+                crop: DrawConstants::new(device)?,
                 output,
                 targets,
                 next: 0,
@@ -1119,17 +1119,24 @@ fn constants(device: &ID3D11Device, bytes: u32) -> Result<ID3D11Buffer> {
 
 // The private buffer keeps its bytes between frames. The shared immediate
 // context need not keep its bindings, so always restore slot zero.
-struct ColorConstants {
+struct DrawConstants<const N: usize> {
     buffer: ID3D11Buffer,
-    uploaded: Option<[u32; 4]>,
+    uploaded: Option<[u32; N]>,
 }
 
-impl ColorConstants {
+impl<const N: usize> DrawConstants<N> {
     fn new(device: &ID3D11Device) -> Result<Self> {
-        Ok(Self { buffer: constants(device, 16)?, uploaded: None })
+        Ok(Self { buffer: constants(device, size_of::<[f32; N]>() as u32)?, uploaded: None })
     }
 
-    fn bind(&mut self, c: &ID3D11DeviceContext, values: [f32; 4]) {
+    // Two-pass resizes alternate axes in the same buffer, so bypass the
+    // comparison and invalidate any cached single-pass parameters.
+    fn overwrite(&mut self, c: &ID3D11DeviceContext, values: &[f32; N]) {
+        self.uploaded = None;
+        upload(c, &self.buffer, values);
+    }
+
+    fn bind(&mut self, c: &ID3D11DeviceContext, values: [f32; N]) {
         let bits = values.map(f32::to_bits);
         if self.uploaded == Some(bits) {
             bind_constants(c, &self.buffer);
