@@ -1,7 +1,9 @@
 //! Process memory of Clip's recording pipelines at 1080p and 4K on WARP: constructed, after the
 //! first frame, in steady state and paused with every converter's targets released. WARP keeps
 //! textures in system memory, so private bytes include them. A hardware driver puts most of them
-//! in video memory instead. This is its own binary so no other test runs in the process.
+//! in video memory instead. Each case gets a fresh device, and every sample first unbinds state,
+//! waits for WARP and trims the device, so deferred destruction can't carry memory between
+//! phases. This is its own binary so no other test runs in the process.
 //! Run with `cargo test --release --test frame_footprint -- --nocapture`.
 
 use std::io::Write;
@@ -12,6 +14,7 @@ use hdrkit::windows::Win32::Foundation::{HMODULE, RECT, S_OK};
 use hdrkit::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
 use hdrkit::windows::Win32::Graphics::Direct3D11::*;
 use hdrkit::windows::Win32::Graphics::Dxgi::Common::*;
+use hdrkit::windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use hdrkit::windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -53,13 +56,15 @@ fn warp() -> (ID3D11Device, ID3D11DeviceContext) {
     (device.unwrap(), context.unwrap())
 }
 
-// Submit everything and wait for WARP, so deferred destruction and lazy commits settle.
+// Unbind everything, submit, wait for WARP and trim, so deferred destruction settles. The
+// converters bind all the state they use on every draw.
 fn settle(device: &ID3D11Device, context: &ID3D11DeviceContext) {
     let mut event = None;
     let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
     unsafe { device.CreateQuery(&desc, Some(&mut event)).unwrap() };
     let event = event.unwrap();
     unsafe {
+        context.ClearState();
         context.End(&event);
         context.Flush();
     }
@@ -70,11 +75,12 @@ fn settle(device: &ID3D11Device, context: &ID3D11DeviceContext) {
             unsafe { (context.vtable().GetData)(context.as_raw(), event.as_raw(), std::ptr::null_mut(), 0, 0) };
         status.ok().unwrap();
         if status == S_OK {
-            return;
+            break;
         }
         assert!(start.elapsed().as_secs() < 60, "WARP event did not complete");
         std::thread::yield_now();
     }
+    unsafe { device.cast::<IDXGIDevice3>().unwrap().Trim() };
 }
 
 // A capture-pool-like scRGB frame. Its contents don't change the footprint.
@@ -147,7 +153,6 @@ impl Pipeline {
 
 #[test]
 fn recording_footprint_at_1080p_and_4k() {
-    let (device, context) = warp();
     let cases = [
         ((1920, 1080), (1920, 1080), true),
         ((1920, 1080), (1920, 1080), false),
@@ -160,6 +165,7 @@ fn recording_footprint_at_1080p_and_4k() {
     ];
     let mut out = std::io::stdout().lock();
     for (source, output, hdr10) in cases {
+        let (device, context) = warp();
         let frame = capture(&device, source);
         settle(&device, &context);
         let base = private_kib();
