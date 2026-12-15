@@ -301,6 +301,78 @@ fn benchmark_mixed_outputs_4k() {
     mixed_output_run((3840, 2160));
 }
 
+// Measure submission separately from a synchronized first frame. Keep
+// shader compilation and source upload out of both paths. These are WARP
+// diagnostics, not hardware performance thresholds.
+fn pq_startup_run(size: (u32, u32)) {
+    use std::hash::{DefaultHasher, Hasher};
+    use std::io::Write;
+    use std::time::Instant;
+
+    let gpu = warp();
+    let (width, height) = size;
+    let full = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+    let row: Vec<_> = (0..width)
+        .flat_map(|x| [half((x + 1) as f32 * 8.0 / width as f32), half(1.0), half(0.5), half(1.0)])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let source = upload(&gpu.0, size, DXGI_FORMAT_R16G16B16A16_FLOAT, &row.repeat(height as usize));
+    let mut warm = Pq::new(&gpu.0, size, 1).unwrap();
+    read(&gpu, &warm.convert(&source, size, full, None).unwrap());
+    drop(warm);
+
+    let mut expected = None;
+    let mut times = [[[0u128; 5]; 3]; 2];
+    for i in 0..5 {
+        for refill in [i % 2 == 0, i % 2 != 0] {
+            let start = Instant::now();
+            let mut pq = Pq::new(&gpu.0, size, 4).unwrap();
+            let setup = start.elapsed();
+            if refill {
+                assert_eq!(pq.release_targets(), 4);
+            }
+            let start = Instant::now();
+            let output = pq.convert(&source, size, full, None).unwrap();
+            let submit = start.elapsed();
+            let (bytes, pitch) = read(&gpu, &output);
+            let synced = start.elapsed();
+            assert_eq!(pq.release_targets(), if refill { 1 } else { 4 });
+            let mut hash = DefaultHasher::new();
+            for row in bytes.chunks_exact(pitch) {
+                hash.write(&row[..width as usize * 2]);
+            }
+            let actual = hash.finish();
+            assert_eq!(*expected.get_or_insert(actual), actual);
+            for (samples, elapsed) in times[usize::from(refill)].iter_mut().zip([setup, submit, synced]) {
+                samples[i] = elapsed.as_micros();
+            }
+        }
+    }
+    let medians = times.map(|metrics| {
+        metrics.map(|mut samples| {
+            samples.sort_unstable();
+            samples[2]
+        })
+    });
+    // Keep one summary in CI logs, even when the harness captures println!.
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "WARP PQ {width}x{height} median of 5 [eager setup, first submit, first + readback] us: retained {:?}, released {:?}",
+        medians[0], medians[1]
+    );
+}
+
+#[test]
+fn pq_first_frame_matches_with_and_without_preallocated_targets() {
+    pq_startup_run((1920, 1080));
+}
+
+#[test]
+#[ignore = "opt-in 4K WARP workload"]
+fn benchmark_pq_startup_4k() {
+    pq_startup_run((3840, 2160));
+}
+
 #[test]
 fn pq_rejects_invalid_target_rings() {
     let (device, _) = warp();
