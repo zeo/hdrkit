@@ -984,14 +984,20 @@ impl Program {
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.IASetInputLayout(None);
             c.VSSetShader(&self.vertex, None);
-            c.PSSetShaderResources(0, Some(&[Some(input)]));
             c.RSSetState(None);
             c.OMSetBlendState(None, None, u32::MAX);
             setup(c);
+            let mut input = Some(input);
             for &(i, target, viewport) in passes {
                 c.PSSetShader(&self.pixels[i], None);
                 c.RSSetViewports(Some(&[viewport]));
                 c.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+                // Replace a previous renderer's targets before sampling.
+                // D3D11 binds a null SRV if the input is still an output.
+                // Both P010 planes read the same source, so bind only once.
+                if let Some(view) = input.take() {
+                    c.PSSetShaderResources(0, Some(&[Some(view)]));
+                }
                 c.Draw(3, 0);
             }
             c.OMSetRenderTargets(None, None);

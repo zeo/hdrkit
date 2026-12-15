@@ -189,6 +189,48 @@ fn unchanged_color_constants_are_rebound_after_another_draw() {
     }
 }
 
+#[test]
+fn captures_left_bound_as_render_targets_match_unbound_input() {
+    let gpu = warp();
+    let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let full = RECT { left: 0, top: 0, right: 8, bottom: 8 };
+    let small = RECT { right: 4, bottom: 4, ..full };
+    // Scaler outputs have both render-target and shader-resource bindings.
+    let renderable = |format, pixels: &[u8]| {
+        let input = upload(&gpu.0, (8, 8), format, pixels);
+        Scaler::new(&gpu.0, Filter::Area, (8, 8), format).unwrap().apply(&input, (8, 8), full).unwrap()
+    };
+    let hdr_pixels: Vec<_> = (1..=64)
+        .flat_map(|i| [half(i as f32 / 8.0), half(1.0), half(0.25), half(1.0)])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let hdr = renderable(fp, &hdr_pixels);
+    let sdr = renderable(rgba, &[180, 90, 45, 255].repeat(64));
+    let check = |source: &ID3D11Texture2D, row: usize, draw: &mut dyn FnMut() -> ID3D11Texture2D| {
+        let mut target = None;
+        unsafe { gpu.0.CreateRenderTargetView(source, None, Some(&mut target)).unwrap() };
+        let (bytes, pitch) = read(&gpu, &draw());
+        let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|r| &r[..row]).copied().collect();
+        for _ in 0..4 {
+            // Simulate an upstream compositor leaving its output on this
+            // device's immediate context, including on ring wraparound.
+            unsafe { gpu.1.OMSetRenderTargets(Some(std::slice::from_ref(&target)), None) };
+            check_pixels(&gpu, &draw(), row, &expected);
+        }
+    };
+    let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();
+    check(&hdr, 32, &mut || tonemap.apply(&hdr).unwrap());
+    let mut pq = Pq::new(&gpu.0, (4, 4), 3).unwrap();
+    for (input, white) in [(&hdr, None), (&sdr, Some(203.0)), (&hdr, None)] {
+        check(input, 8, &mut || pq.convert(input, (8, 8), small, white).unwrap());
+    }
+    for filter in [Filter::Bilinear, Filter::Lanczos] {
+        let mut scaler = Scaler::new(&gpu.0, filter, (4, 4), fp).unwrap();
+        check(&hdr, 32, &mut || scaler.apply(&hdr, (8, 8), small).unwrap());
+    }
+}
+
 fn staging_input(device: &ID3D11Device) -> ID3D11Texture2D {
     // A real staging texture can be read back, but not sampled by a shader.
     let desc = D3D11_TEXTURE2D_DESC {
