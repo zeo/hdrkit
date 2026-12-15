@@ -937,7 +937,19 @@ impl Tonemap {
 
     /// Returns a BGRA texture the size of `source`, which the next call draws over.
     pub fn apply(&mut self, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
-        let size = size(source);
+        self.draw(source, size(source))
+    }
+
+    /// Tonemap just the top-left content of a padded capture. Each dimension
+    /// is clamped to 1..=source size, as for `Scaler` and `Pq`. No resampling:
+    /// the returned BGRA texture has the clamped size. A change of output
+    /// size replaces the cached target.
+    pub fn apply_content(&mut self, source: &ID3D11Texture2D, content: (u32, u32)) -> Result<ID3D11Texture2D> {
+        let extent = size(source);
+        self.draw(source, (content.0.clamp(1, extent.0), content.1.clamp(1, extent.1)))
+    }
+
+    fn draw(&mut self, source: &ID3D11Texture2D, size: (u32, u32)) -> Result<ID3D11Texture2D> {
         if self.target.as_ref().is_none_or(|t| t.2 != size) {
             let texture = texture(&self.program.device, size, DXGI_FORMAT_B8G8R8A8_UNORM)?;
             let view = view(&self.program.device, &texture, DXGI_FORMAT_B8G8R8A8_UNORM)?;

@@ -115,6 +115,33 @@ fn tonemap_keeps_sdr_grey_and_puts_the_panel_peak_on_white() {
 }
 
 #[test]
+fn tonemap_content_matches_the_full_frame_crop_without_scaling_padding() {
+    let gpu = warp();
+    let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();
+    let pixels: Vec<_> = (1..=20)
+        .flat_map(|i| [half(i as f32 * 0.25), half(1.0), half(4.0 / i as f32), half(1.0)])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let src = upload(&gpu.0, (5, 4), DXGI_FORMAT_R16G16B16A16_FLOAT, &pixels);
+    let full = tonemap.apply(&src).unwrap();
+    let (bytes, pitch) = read(&gpu, &full);
+    for (content, expected) in [((9, 8), (5, 4)), ((0, 3), (1, 3)), ((4, 0), (4, 1)), ((3, 2), (3, 2))] {
+        let cropped = tonemap.apply_content(&src, content).unwrap();
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { cropped.GetDesc(&mut desc) };
+        assert_eq!((desc.Width, desc.Height), expected);
+        let width = expected.0 as usize * 4;
+        let reference: Vec<_> =
+            bytes.chunks_exact(pitch).take(expected.1 as usize).flat_map(|row| &row[..width]).copied().collect();
+        check_pixels(&gpu, &cropped, width, &reference);
+        assert_eq!(tonemap.apply_content(&src, content).unwrap(), cropped);
+    }
+    let restored = tonemap.apply(&src).unwrap();
+    let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..20]).copied().collect();
+    check_pixels(&gpu, &restored, 20, &expected);
+}
+
+#[test]
 fn a_followed_display_matches_a_tonemap_built_for_it() {
     let gpu = warp();
     let dimmer = Display { sdr_white: 120.0, peak: 600.0, ..PANEL };
