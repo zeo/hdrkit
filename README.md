@@ -55,6 +55,14 @@ To report process memory, Rust heap use and program creation time from a fresh p
 cargo test --release --test footprint -- --nocapture
 ```
 
+To report the process memory of Clip's HDR10 and H.264 pipelines at 1080p and 4K (constructed, first frame, steady state, paused and dropped) on Windows:
+
+```
+cargo test --release --test frame_footprint -- --nocapture
+```
+
+WARP keeps textures in system memory, so these private bytes include every target. A hardware driver places most of them in video memory instead.
+
 To compare warm FP16 bilinear sessions on Windows:
 
 ```
