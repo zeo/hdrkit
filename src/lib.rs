@@ -873,6 +873,13 @@ impl Bytecode {
     }
 }
 
+// A successful HRESULT should come with an object. Error::from reads
+// and clears COM error info on the calling thread, so only construct
+// the fallback error if the output really is missing.
+fn created<T>(object: Option<T>) -> Result<T> {
+    object.ok_or_else(|| Error::from(E_FAIL))
+}
+
 impl Program {
     fn new<P: AsRef<[u8]>>(device: &ID3D11Device, (vertex, code): (&[u8], &[P])) -> Result<Self> {
         unsafe {
@@ -882,13 +889,13 @@ impl Program {
             for pixel in code {
                 let mut ps = None;
                 device.CreatePixelShader(pixel.as_ref(), None, Some(&mut ps))?;
-                pixels.push(ps.ok_or(Error::from(E_FAIL))?);
+                pixels.push(created(ps)?);
             }
             Ok(Self {
                 device: device.clone(),
                 context: device.GetImmediateContext()?,
                 multithread: OnceLock::new(),
-                vertex: vs.ok_or(Error::from(E_FAIL))?,
+                vertex: created(vs)?,
                 pixels,
             })
         }
@@ -913,7 +920,7 @@ impl Program {
     fn input_view(&self, source: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView> {
         let mut input = None;
         unsafe { self.device.CreateShaderResourceView(source, None, Some(&mut input))? };
-        input.ok_or(Error::from(E_FAIL))
+        created(input)
     }
 
     fn draw_view(
@@ -1088,7 +1095,7 @@ impl Pq {
             }
             Ok(Self {
                 program,
-                sampler: sampler.ok_or(Error::from(E_FAIL))?,
+                sampler: created(sampler)?,
                 crop: DrawConstants::new(device)?,
                 output,
                 targets,
@@ -1257,7 +1264,7 @@ fn texture(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> Resu
     let desc = texture_desc(size, format);
     let mut texture = None;
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
-    texture.ok_or(Error::from(E_FAIL))
+    created(texture)
 }
 
 /// A pixel shader constant buffer of `bytes`, a multiple of 16
@@ -1270,7 +1277,7 @@ fn constants(device: &ID3D11Device, bytes: u32) -> Result<ID3D11Buffer> {
     };
     let mut buffer = None;
     unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer))? };
-    buffer.ok_or(Error::from(E_FAIL))
+    created(buffer)
 }
 
 // The private buffer keeps its bytes between frames. The shared immediate
@@ -1313,7 +1320,7 @@ fn view(device: &ID3D11Device, texture: &ID3D11Texture2D, format: DXGI_FORMAT) -
     };
     let mut view = None;
     unsafe { device.CreateRenderTargetView(texture, Some(&desc), Some(&mut view))? };
-    view.ok_or(Error::from(E_FAIL))
+    created(view)
 }
 
 #[cfg(any(test, not(hdrkit_prebuilt)))]
@@ -1338,7 +1345,7 @@ unsafe fn compile(source: &str, entry: PCSTR, target: PCSTR, macros: &[D3D_SHADE
         let log = errors.map(|b| String::from_utf8_lossy(bytes(&b)).into_owned()).unwrap_or_default();
         return Err(Error::new(e.code(), format!("shader didn't compile: {log}")));
     }
-    code.ok_or(Error::from(E_FAIL))
+    created(code)
 }
 
 #[cfg(any(test, not(hdrkit_prebuilt)))]
@@ -1413,6 +1420,19 @@ mod tests {
         });
         assert_eq!(builds.into_inner(), 1);
         assert!(slot.get(|| panic!("warm lookup recompiled")).is_ok());
+    }
+
+    #[test]
+    fn only_a_missing_object_consumes_the_com_diagnostic() {
+        // Put a diagnostic on this thread. With slim errors the pointer
+        // is null, but the fallback HRESULT must still be E_FAIL.
+        let error = Error::new(E_FAIL, "missing D3D object");
+        let expected = error.as_ptr();
+        let _: windows::core::HRESULT = error.into();
+        assert_eq!(created(Some(42)).unwrap(), 42);
+        let missing = created::<()>(None).unwrap_err();
+        assert_eq!(missing.code(), E_FAIL);
+        assert_eq!(missing.as_ptr(), expected);
     }
 
     #[test]
