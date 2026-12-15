@@ -2,6 +2,7 @@
 //! scRGB frames to sRGB, write scRGB or sRGB frames as HDR10 P010, and resample with kernels that
 //! widen with the downscale ratio.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -69,21 +70,60 @@ pub fn mastering(monitor: HMONITOR) -> Result<Mastering> {
     Ok(Mastering { primaries, min: desc.MinLuminance.clamp(0.0, max), max, average })
 }
 
+type OutputHint = Cell<Option<(HMONITOR, u32, u32)>>;
+
 fn output(monitor: HMONITOR) -> Result<DXGI_OUTPUT_DESC1> {
+    // Separate capture threads may follow different monitors. Retain no
+    // DXGI interfaces or display settings between polls.
+    thread_local! { static LAST: OutputHint = const { Cell::new(None) }; }
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-        let mut a = 0;
-        while let Ok(adapter) = factory.EnumAdapters1(a) {
-            let mut o = 0;
-            while let Ok(output) = adapter.EnumOutputs(o) {
-                let desc = output.cast::<IDXGIOutput6>()?.GetDesc1()?;
-                if desc.Monitor == monitor {
-                    return Ok(desc);
-                }
-                o += 1;
+        LAST.with(|hint| {
+            find_output(
+                monitor,
+                hint,
+                |a| factory.EnumAdapters1(a),
+                |adapter, o| adapter.EnumOutputs(o),
+                |output| output.cast::<IDXGIOutput6>()?.GetDesc1(),
+            )
+        })
+    }
+}
+
+fn find_output<A, O>(
+    monitor: HMONITOR,
+    hint: &OutputHint,
+    adapter_at: impl Fn(u32) -> Result<A>,
+    output_at: impl Fn(&A, u32) -> Result<O>,
+    describe: impl Fn(O) -> Result<DXGI_OUTPUT_DESC1>,
+) -> Result<DXGI_OUTPUT_DESC1> {
+    // The previous indices are just a suggested starting point. Check
+    // identity on a fresh descriptor; any miss or error takes the normal
+    // enumeration path, which also handles disconnection and reordering.
+    if let Some((_, a, o)) = hint.get().filter(|last| last.0 == monitor) {
+        let probe = adapter_at(a).and_then(|adapter| output_at(&adapter, o)).and_then(&describe);
+        if let Ok(desc) = probe {
+            if desc.Monitor == monitor {
+                return Ok(desc);
             }
-            a += 1;
         }
+        hint.set(None);
+    }
+    let mut a = 0;
+    while let Ok(adapter) = adapter_at(a) {
+        let mut o = 0;
+        while let Ok(output) = output_at(&adapter, o) {
+            let desc = describe(output)?;
+            if desc.Monitor == monitor {
+                // A primary display already takes just one probe.
+                if (a, o) != (0, 0) && !monitor.0.is_null() {
+                    hint.set(Some((monitor, a, o)));
+                }
+                return Ok(desc);
+            }
+            o += 1;
+        }
+        a += 1;
     }
     Err(Error::new(DXGI_ERROR_NOT_FOUND, "the monitor is not on any adapter"))
 }
@@ -1688,6 +1728,47 @@ mod tests {
         ] {
             assert!(!can_blit(&other, &dst, true, Filter::Area));
         }
+    }
+
+    #[test]
+    fn output_hint_checks_live_identity_and_recovers_from_reordering_and_errors() {
+        let hint = OutputHint::new(None);
+        let handle = |id| HMONITOR(std::ptr::without_provenance_mut(id));
+        let scan = |layout: &[&[usize]], id, peak, fail_once| {
+            let reads = Cell::new(0);
+            let result = find_output(
+                handle(id),
+                &hint,
+                |a| layout.get(a as usize).copied().ok_or_else(|| Error::from(DXGI_ERROR_NOT_FOUND)),
+                |gpu, o| gpu.get(o as usize).copied().ok_or_else(|| Error::from(DXGI_ERROR_NOT_FOUND)),
+                |current| {
+                    reads.set(reads.get() + 1);
+                    if fail_once && reads.get() == 1 {
+                        return Err(Error::from(E_FAIL));
+                    }
+                    Ok(DXGI_OUTPUT_DESC1 { Monitor: handle(current), MaxLuminance: peak, ..Default::default() })
+                },
+            );
+            if let Ok(desc) = &result {
+                assert_eq!(desc.Monitor, handle(id));
+                assert_eq!(desc.MaxLuminance, peak);
+            }
+            (result.map(|_| ()).map_err(|e| e.code()), reads.get())
+        };
+        let original: &[&[usize]] = &[&[1, 2], &[3, 4]];
+        assert_eq!(scan(original, 4, 600.0, false), (Ok(()), 4));
+        assert_eq!(scan(original, 4, 800.0, false), (Ok(()), 1));
+        assert_eq!(scan(original, 1, 300.0, false), (Ok(()), 1));
+        assert_eq!(scan(original, 4, 700.0, true), (Ok(()), 5));
+        let moved: &[&[usize]] = &[&[1, 4], &[2, 3]];
+        assert_eq!(scan(moved, 4, 900.0, false), (Ok(()), 3));
+        assert_eq!(scan(moved, 4, 850.0, false), (Ok(()), 1));
+        assert_eq!(scan(&[&[4]], 4, 400.0, false), (Ok(()), 1));
+        assert_eq!(hint.get(), None);
+        assert_eq!(scan(original, 4, 600.0, false), (Ok(()), 4));
+        assert_eq!(scan(&[&[1]], 4, 0.0, false), (Err(DXGI_ERROR_NOT_FOUND), 1));
+        assert_eq!(hint.get(), None);
+        assert_eq!(scan(original, 4, 600.0, true), (Err(E_FAIL), 1));
     }
 
     #[test]
