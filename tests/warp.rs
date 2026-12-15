@@ -1123,6 +1123,27 @@ fn two_pass_constants_rebind_after_context_changes_and_follow_each_axis() {
 }
 
 #[test]
+fn growing_and_shrinking_window_rows_match_fresh_scalers() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let pixels: Vec<_> = (0..35 * 30).flat_map(|i| [i as u8, (i * 13) as u8, (i * 17) as u8, 255]).collect();
+    let source = upload(&gpu.0, (35, 30), format, &pixels);
+    let dest = RECT { left: 0, top: 0, right: 24, bottom: 12 };
+    for filter in [Filter::Bicubic, Filter::Lanczos, Filter::Area] {
+        let new = || Scaler::new(&gpu.0, filter, (24, 12), format).unwrap();
+        let mut reused = new();
+        for height in (13..=30).chain((13..30).rev()) {
+            let content = (35, height);
+            let fresh = new().apply(&source, content, dest).unwrap();
+            let (bytes, pitch) = read(&gpu, &fresh);
+            let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..96]).copied().collect();
+            let frame = reused.apply(&source, content, dest).unwrap();
+            check_pixels(&gpu, &frame, 96, &expected);
+        }
+    }
+}
+
+#[test]
 fn reused_scratch_views_follow_new_sources_and_resize_after_release() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;
