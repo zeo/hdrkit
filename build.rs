@@ -109,7 +109,7 @@ mod fxc {
         assert!(entry.ends_with('\0') && target.ends_with('\0'));
         let value = filter.map(|v| format!("{v:e}\0"));
         let mut macros: Vec<Macro> =
-            value.iter().map(|value| Macro { name: b"FILTER\0".as_ptr(), definition: value.as_ptr() }).collect();
+            value.iter().map(|value| Macro { name: c"FILTER".as_ptr().cast(), definition: value.as_ptr() }).collect();
         macros.push(Macro { name: std::ptr::null(), definition: std::ptr::null() });
         let (mut code, mut errors) = (std::ptr::null_mut(), std::ptr::null_mut());
         let status = unsafe {
