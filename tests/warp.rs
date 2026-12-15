@@ -1325,36 +1325,110 @@ fn bilinear_scrgb_reductions_preserve_signed_zero_and_nonfinite_results() {
     }
 }
 
-#[test]
-fn bilinear_1440p_to_1080p_matches_two_pass_scrgb_at_every_pixel() {
+// An event query completes once prior commands finish, without copying
+// the whole FP16 image back to the CPU in the timed region.
+fn finish_batch(context: &ID3D11DeviceContext, event: &ID3D11Query) {
+    use hdrkit::windows::core::Interface;
+    use hdrkit::windows::Win32::Foundation::S_OK;
+
+    unsafe { context.End(event) };
+    let start = std::time::Instant::now();
+    loop {
+        // The Result wrapper loses S_FALSE (not ready). A null destination
+        // and zero bytes request status only.
+        let status =
+            unsafe { (context.vtable().GetData)(context.as_raw(), event.as_raw(), std::ptr::null_mut(), 0, 0) };
+        status.ok().unwrap();
+        if status == S_OK {
+            return;
+        }
+        assert!(start.elapsed().as_secs() < 30, "WARP event did not complete");
+        std::thread::yield_now();
+    }
+}
+
+fn bilinear_batches(size: (u32, u32)) {
+    use std::io::Write;
+    use std::time::Instant;
+
     let gpu = warp();
     let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    let size = (2560, 1440);
     let dest = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-    let mut scaler = Scaler::new(&gpu.0, Filter::Bilinear, (1920, 1080), fp).unwrap();
     // Vary both axes, including negative values and highlights, without
     // synthesizing a whole desktop one pixel at a time in debug builds.
-    let strip: Vec<_> = (0..2560 * 8)
+    let strip: Vec<_> = (0..size.0 * 8)
         .flat_map(|i| {
             let v = (i * 73 % 4096 + 1) as f32;
             [half(v / 512.0), 0x8000 | half(1.0 / v), half(v / 4096.0), half(1.0)]
         })
         .flat_map(u16::to_le_bytes)
         .collect();
-    let pixels = strip.repeat(180);
-    let run = |scaler: &mut Scaler, extra_mip| {
+    assert!(size.1.is_multiple_of(8));
+    let pixels = strip.repeat(size.1 as usize / 8);
+    let mut event = None;
+    let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+    unsafe { gpu.0.CreateQuery(&desc, Some(&mut event)).unwrap() };
+    let event = event.unwrap();
+
+    // An unused second mip forces the reference path with identical mip
+    // zero. Warm shaders, textures and bindings before either measurement.
+    let mut paths = [true, false].map(|extra_mip| {
         let input = upload_with_extra_mip(&gpu.0, size, fp, &pixels, extra_mip);
+        let mut scaler = Scaler::new(&gpu.0, Filter::Bilinear, (1920, 1080), fp).unwrap();
         let frame = scaler.apply(&input, size, dest).unwrap();
-        assert_eq!(scaler.release_scratch(), extra_mip);
-        read(&gpu, &frame)
-    };
-    let (baseline, before_pitch) = run(&mut scaler, true);
-    let (direct, after_pitch) = run(&mut scaler, false);
+        finish_batch(&gpu.1, &event);
+        (scaler, input, frame)
+    });
+    drop(pixels);
+
+    let mut samples = [[[0u128; 2]; 2]; 7];
+    for (i, pair) in samples.iter_mut().enumerate() {
+        for path in [i % 2, 1 - i % 2] {
+            let (scaler, input, frame) = &mut paths[path];
+            let start = Instant::now();
+            for _ in 0..4 {
+                *frame = scaler.apply(input, size, dest).unwrap();
+            }
+            let submit = start.elapsed();
+            finish_batch(&gpu.1, &event);
+            pair[path] = [submit.as_micros(), start.elapsed().as_micros()];
+        }
+    }
+
+    assert!(paths[0].0.release_scratch());
+    assert!(!paths[1].0.release_scratch());
+    let (baseline, before_pitch) = read(&gpu, &paths[0].2);
+    let (direct, after_pitch) = read(&gpu, &paths[1].2);
     for y in 0..1080 {
         let before = &baseline[y * before_pitch..][..1920 * 8];
         let after = &direct[y * after_pitch..][..1920 * 8];
         assert!(before == after, "FP16 mismatch at row {y}");
     }
+
+    let medians = |path: usize| {
+        [0, 1].map(|metric| {
+            let mut values = samples.map(|pair| pair[path][metric]);
+            values.sort_unstable();
+            values[values.len() / 2]
+        })
+    };
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "WARP FP16 {size:?} to 1080p median of 7 x 4 frames [submit, complete] us: two-pass {:?}, direct {:?}",
+        medians(0),
+        medians(1)
+    );
+}
+
+#[test]
+fn bilinear_1440p_to_1080p_matches_two_pass_scrgb_at_every_pixel() {
+    bilinear_batches((2560, 1440));
+}
+
+#[test]
+#[ignore = "opt-in 4K WARP workload"]
+fn benchmark_bilinear_4k() {
+    bilinear_batches((3840, 2160));
 }
 
 #[test]

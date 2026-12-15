@@ -45,6 +45,15 @@ cargo test
 
 The shader tests run on WARP, so they need no GPU and pass on a headless CI runner. They check that SDR grey 128 survives the tonemap, the panel peak reaches 255, and a followed display draws the same as a tonemap built for it. They compare the PQ codes at 203 and 1000 nits against a separate ST 2084 implementation, require every filter to leave a frame untouched at 1:1, and require area to average one white column in four to a flat 64.
 
+To compare warm FP16 bilinear sessions on Windows:
+
+```
+cargo test --release --test warp bilinear_1440p_to_1080p -- --nocapture --test-threads=1
+cargo test --release --test warp benchmark_bilinear_4k -- --ignored --nocapture --test-threads=1
+```
+
+The benchmark alternates direct and two-pass scaling to 1080p. An unused extra input mip forces the reference path; both sample the same mip-zero pixels. Each result is the median of seven four-frame batches, in microseconds. Submission measures the four calls alone. Completion includes submission and waiting for a D3D11 event. Upload, shader warmup, readback and byte comparison are outside both timers. The test checks scratch use and every output pixel, not a speed threshold. These are software-renderer wall times, not GPU timings.
+
 To compare retaining vs. releasing targets across SDR/HDR switches on Windows:
 
 ```
