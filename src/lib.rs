@@ -407,9 +407,9 @@ float4 resample(float4 position : SV_Position) : SV_Target {
             float4 b = averagePair(bl, br);
             return averagePair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)));
         }
-        // Area covers 1.5 texels. Half-integer bilinear steps alternate
-        // 3:1 and 1:3 weights. At odd integer steps keep the zero-weight
-        // neighbor too: 0 * infinity must still propagate a NaN on scRGB.
+        // Area covers 1.5 texels. Bilinear uses the fractional position
+        // on each axis. Keep the zero-weight neighbor at exact centers:
+        // 0 * infinity must still propagate a NaN on scRGB.
         float2 first = 1 - frac(edge);
         float4 a = weightedPair(tl, tr, first.x, scale.x);
         float4 b = weightedPair(bl, br, first.x, scale.x);
@@ -484,36 +484,42 @@ impl Filter {
     }
 
     // Each axis touches just two texels per output with no edge clamping.
-    fn box_scale(self, source: (u32, u32), dest: (u32, u32), format: DXGI_FORMAT) -> Option<f32> {
-        if !matches!(self, Self::Bilinear | Self::Area) {
+    fn box_scale(self, source: (u32, u32), dest: (u32, u32), from: DXGI_FORMAT, to: DXGI_FORMAT) -> Option<(f32, f32)> {
+        if !matches!(self, Self::Bilinear | Self::Area) || source.0 <= dest.0 || source.1 <= dest.1 {
             return None;
         }
-        let fits = |n, d| dest.1.checked_mul(n) == Some(source.1 * d) && dest.0.checked_mul(n) == Some(source.0 * d);
-        // For any even integer step, bilinear lands midway between texels.
-        // Keep the common halving case division-free.
+        let fits = |n, d| dest.1 * n == source.1 * d && dest.0 * n == source.0 * d;
+        // Keep common ratios division-free. Area needs the exact footprint.
         if fits(2, 1) {
-            Some(2.0)
-        } else if fits(3, 2) {
-            Some(1.5)
-        } else if self == Self::Bilinear {
-            // At 4:3 even the outermost centers are 2/3 of a texel
-            // inside the source, so both neighbors are always in bounds.
-            if fits(4, 3) {
-                return Some(4.0 / 3.0);
-            }
-            if dest.1 > source.1 / 2 {
-                return None;
-            }
-            // Count half-texels so every center and weight is exact.
-            // Odd integer UNORM steps already use the cheaper center path.
-            let halves = (2 * source.1).checked_div(dest.1)?;
-            if halves % 4 == 2 && format != DXGI_FORMAT_R16G16B16A16_FLOAT {
-                return None;
-            }
-            fits(halves, 2).then_some(halves as f32 * 0.5)
-        } else {
-            None
+            return Some((2.0, 2.0));
         }
+        if fits(3, 2) {
+            return Some((1.5, 1.5));
+        }
+        if self != Self::Bilinear {
+            return None;
+        }
+        if fits(4, 3) {
+            return Some((4.0 / 3.0, 4.0 / 3.0));
+        }
+        // Keep the cheaper horizontal-only path when the vertical step
+        // selects UNORM texel centers and no second rounding is needed.
+        if from != DXGI_FORMAT_R16G16B16A16_FLOAT
+            && self.selects_center(source.1, dest.1)
+            && (to == DXGI_FORMAT_R16G16B16A16_FLOAT || self.selects_center(source.0, dest.0))
+        {
+            return None;
+        }
+        // Each axis can use its own step. The first center is at least
+        // 0.5. Near 1:1, the last center can round onto the last texel
+        // (e.g. 4096 to 4095); the next tap would need edge clamping,
+        // even at zero weight for FP16 infinities. Fall back in that case.
+        let step = |input: u32, output: u32| {
+            let k = input as f32 / output as f32;
+            let last = (output as f32 - 0.5) * k;
+            (last < input as f32 - 0.5).then_some(k)
+        };
+        step(source.0, dest.0).zip(step(source.1, dest.1))
     }
 
     fn area_taps(self, scale: f32, format: DXGI_FORMAT) -> f32 {
@@ -661,7 +667,7 @@ impl Scaler {
         let size = (desc.Width, desc.Height);
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
         if source != &self.output.0 {
-            let scale = self.filter.box_scale(content, extent, desc.Format);
+            let scale = self.filter.box_scale(content, extent, desc.Format, self.format);
             if (scale.is_some() || self.filter.selects_center(content.1, extent.1))
                 && self.blit_single(source, &desc, content, dest, extent, scale)?
             {
@@ -740,7 +746,7 @@ impl Scaler {
         content: (u32, u32),
         dest: RECT,
         (width, height): (u32, u32),
-        box_scale: Option<f32>,
+        box_scale: Option<(f32, f32)>,
     ) -> Result<bool> {
         let (output, view, size) = &self.output;
         // The output's creation parameters never change. Only the caller's
@@ -771,7 +777,8 @@ impl Scaler {
         let clipped = visible != dest;
         let fills = visible == target;
         let whole = !resize && !clipped && fills && content == (src.Width, src.Height);
-        let allow_fp16 = whole || box_scale == Some(2.0) || (self.filter == Filter::Bilinear && box_scale.is_some());
+        let allow_fp16 =
+            whole || box_scale == Some((2.0, 2.0)) || (self.filter == Filter::Bilinear && box_scale.is_some());
         if visible.left >= visible.right
             || visible.top >= visible.bottom
             || !can_blit(src, &dst, allow_fp16, self.filter)
@@ -781,10 +788,12 @@ impl Scaler {
         }
         let between = (width.min(dst.Width.next_multiple_of(2)), content.1);
         if resize || src.Format != dst.Format {
-            let (sx, sy, taps) = if let Some(scale) = box_scale {
-                let integer = scale as u32;
-                let average = integer.is_multiple_of(2) && scale == integer as f32;
-                (scale, scale, if average { -1.0 } else { -2.0 })
+            let (sx, sy, taps) = if let Some((sx, sy)) = box_scale {
+                let even = |k: f32| {
+                    let integer = k as u32;
+                    integer.is_multiple_of(2) && k == integer as f32
+                };
+                (sx, sy, if even(sx) && even(sy) { -1.0 } else { -2.0 })
             } else if resize {
                 let sx = content.0 as f32 / width as f32;
                 (sx, content.1 as f32 / height as f32, self.filter.area_taps(sx, src.Format))
@@ -1689,6 +1698,21 @@ mod tests {
         assert!(!covers(RECT { bottom: 3, ..crop }));
         assert!(!covers(RECT { left: i32::MIN, ..crop }));
         assert!(!covers(RECT { bottom: 16_384, ..crop }));
+    }
+
+    #[test]
+    fn bilinear_pairs_use_independent_steps_only_with_in_bounds_neighbors() {
+        let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let pairs = |source, dest| Filter::Bilinear.box_scale(source, dest, fp, fp);
+        assert_eq!(pairs((1366, 768), (1280, 720)), Some((1366.0 / 1280.0, 768.0 / 720.0)));
+        assert_eq!(pairs((4096, 2160), (4095, 1080)), None);
+        assert_eq!(pairs((2160, 4096), (1080, 4095)), None);
+        assert_eq!(pairs((8, 8), (8, 4)), None);
+        assert_eq!(pairs((8, 8), (9, 4)), None);
+        assert_eq!(Filter::Bilinear.box_scale((12, 12), (4, 4), rgba, rgba), None);
+        assert_eq!(Filter::Bilinear.box_scale((10, 12), (4, 4), rgba, fp), None);
+        assert_eq!(Filter::Area.box_scale((1366, 768), (1280, 720), rgba, rgba), None);
     }
 
     #[test]

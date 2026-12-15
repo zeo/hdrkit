@@ -889,23 +889,23 @@ fn scaler_and_pq_submit_only_the_required_fullscreen_triangles() {
         (Filter::Bilinear, bgra, (6, 6), inset, 1),
         (Filter::Bilinear, rgba, (6, 6), inset, 1),
         (Filter::Bilinear, fp16, (6, 6), inset, 1),
-        (Filter::Bilinear, bgra, (6, 5), inset, 2),
+        (Filter::Bilinear, bgra, (6, 5), inset, 1),
         (Filter::Bilinear, bgra, (8, 8), three_quarters, 1),
         (Filter::Bilinear, fp16, (8, 8), three_quarters, 1),
-        (Filter::Bilinear, bgra, (7, 8), three_quarters, 2),
-        (Filter::Bilinear, bgra, (8, 7), three_quarters, 2),
+        (Filter::Bilinear, bgra, (7, 8), three_quarters, 1),
+        (Filter::Bilinear, bgra, (8, 7), three_quarters, 1),
         (Filter::Area, bgra, (8, 8), three_quarters, 2),
-        (Filter::Bilinear, bgra, (8, 7), inset, 2),
+        (Filter::Bilinear, bgra, (8, 7), inset, 1),
         (Filter::Bilinear, bgra, (8, 8), small, 1),
         (Filter::Bilinear, fp16, (8, 8), small, 1),
-        (Filter::Bilinear, bgra, (8, 4), small, 2),
+        (Filter::Bilinear, bgra, (8, 4), small, 1),
         (Filter::Bilinear, bgra, (6, 6), small, 1),
         (Filter::Bilinear, bgra, (5, 5), small, 1),
         (Filter::Bilinear, rgba, (7, 7), small, 1),
         (Filter::Bilinear, rgba, (6, 2), small, 1),
         (Filter::Bilinear, fp16, (5, 6), small, 1),
-        (Filter::Bilinear, bgra, (5, 6), small, 2),
-        (Filter::Bilinear, fp16, (6, 4), small, 2),
+        (Filter::Bilinear, bgra, (5, 6), small, 1),
+        (Filter::Bilinear, fp16, (6, 4), small, 1),
         (Filter::Area, bgra, (6, 6), small, 2),
         (Filter::Bicubic, fp16, (8, 4), inset, 2),
         (Filter::Area, rgba, (8, 4), inset, 2),
@@ -937,7 +937,7 @@ fn scaler_and_pq_submit_only_the_required_fullscreen_triangles() {
         (Filter::Area, bgra, (8, 8), 2),
         (Filter::Bilinear, fp16, (8, 8), 1),
         (Filter::Bilinear, fp16, (6, 6), 1),
-        (Filter::Bilinear, fp16, (8, 7), 2),
+        (Filter::Bilinear, fp16, (8, 7), 1),
         (Filter::Bilinear, bgra, (8, 8), 2),
     ] {
         let mut scaler = Scaler::new(device, filter, (8, 8), format).unwrap();
@@ -1539,6 +1539,10 @@ fn box_reductions_preserve_horizontal_fp16_rounding() {
         for (filter, width, height, columns, rows) in [
             (Filter::Area, 16, 10, 8, 5),
             (Filter::Area, 12, 9, 8, 6),
+            (Filter::Bilinear, 17, 11, 9, 7),
+            (Filter::Bilinear, 13, 10, 8, 3),
+            (Filter::Bilinear, 11, 8, 10, 7),
+            (Filter::Bilinear, 8, 4, 2, 2),
             (Filter::Bilinear, 12, 9, 8, 6),
             (Filter::Bilinear, 12, 8, 9, 6),
             (Filter::Bilinear, 15, 10, 6, 4),
@@ -1566,6 +1570,31 @@ fn box_reductions_preserve_horizontal_fp16_rounding() {
 }
 
 #[test]
+fn bilinear_desktop_reduction_matches_clamped_reference_on_both_axes() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    for (width, height, w, h, direct) in
+        [(1366, 768, 1280, 720, true), (4096, 8, 4095, 5, false), (8, 4096, 5, 4095, false)]
+    {
+        let size = (width, height);
+        let pixels: Vec<_> =
+            (0..width * height).flat_map(|i| [i as u8, (i * 13) as u8, (i * 37) as u8, (i * 59) as u8]).collect();
+        let source = upload(&gpu.0, size, format, &pixels);
+        let reference = upload_with_extra_mip(&gpu.0, size, format, &pixels, true);
+        let rect = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+        let mut scaler = Scaler::new(&gpu.0, Filter::Bilinear, (w, h), format).unwrap();
+        let baseline = scaler.apply(&reference, size, rect).unwrap();
+        assert!(scaler.release_scratch());
+        let (bytes, pitch) = read(&gpu, &baseline);
+        let row = w as usize * 4;
+        let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|r| &r[..row]).copied().collect();
+        let output = scaler.apply(&source, size, rect).unwrap();
+        assert_eq!(scaler.release_scratch(), !direct);
+        check_pixels(&gpu, &output, row, &expected);
+    }
+}
+
+#[test]
 fn bilinear_scrgb_reductions_preserve_signed_zero_and_nonfinite_results() {
     let gpu = warp();
     let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1577,9 +1606,19 @@ fn bilinear_scrgb_reductions_preserve_signed_zero_and_nonfinite_results() {
         .collect();
     let src = upload(&gpu.0, (256, 256), fp, &pixels);
     let reference = upload_with_extra_mip(&gpu.0, (256, 256), fp, &pixels, true);
-    for (width, reduced) in
-        [(256, 128), (256, 192), (252, 168), (250, 100), (252, 84), (252, 72), (256, 64), (250, 50), (252, 42)]
-    {
+    for (width, reduced) in [
+        (256, 255),
+        (256, 173),
+        (256, 128),
+        (256, 192),
+        (252, 168),
+        (250, 100),
+        (252, 84),
+        (252, 72),
+        (256, 64),
+        (250, 50),
+        (252, 42),
+    ] {
         let size = (reduced, reduced);
         let dest = RECT { left: 0, top: 0, right: reduced as i32, bottom: reduced as i32 };
         let mut scaler = Scaler::new(&gpu.0, Filter::Bilinear, size, fp).unwrap();
