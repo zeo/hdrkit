@@ -379,7 +379,9 @@ pub struct Scaler {
     format: DXGI_FORMAT,
     program: Program,
     pass: DrawConstants<8>,
-    output: (ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32)),
+    // Created by the first frame that draws and again after `release_output`.
+    output: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    size: (u32, u32),
     // Both views keep the private scratch texture alive. Never cache an
     // external source view: capture pools must be free to recycle frames.
     middle: Option<Scratch>,
@@ -415,14 +417,16 @@ fn scaler_extent(dest: RECT) -> Result<(u32, u32)> {
 impl Scaler {
     pub fn new(device: &ID3D11Device, filter: Filter, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
         let program = Program::new(device, program_code(RESAMPLE_PROGRAM + filter as usize)?)?;
-        let texture = texture(device, size, format)?;
-        let view = view(device, &texture, format)?;
+        // Reject an unusable size or format now, but allocate the output on
+        // first use: without an output pointer D3D11 only validates the description.
+        unsafe { device.CreateTexture2D(&texture_desc(size, format), None, None)? };
         Ok(Self {
             filter,
             format,
             program,
             pass: DrawConstants::new(device)?,
-            output: (texture, view, size),
+            output: None,
+            size,
             middle: None,
             capacity: (0, 0),
             middle_rows: 0,
@@ -441,6 +445,26 @@ impl Scaler {
         self.middle.take().is_some()
     }
 
+    /// Drop the output texture and its view, for example during a long pause.
+    /// Returns whether there was an output to release. Textures returned
+    /// earlier stay valid for whoever holds them. The next `apply` allocates
+    /// a new output, which it returns from then on, and can fail if that
+    /// allocation fails. With `release_scratch` this releases every texture
+    /// the scaler owns; only its shaders and constant buffers remain.
+    pub fn release_output(&mut self) -> bool {
+        self.output.take().is_some()
+    }
+
+    // Only called once the input is known to be usable.
+    fn ensure_output(&mut self) -> Result<()> {
+        if self.output.is_none() {
+            let texture = texture(&self.program.device, self.size, self.format)?;
+            let view = view(&self.program.device, &texture, self.format)?;
+            self.output = Some((texture, view));
+        }
+        Ok(())
+    }
+
     // Keep scratch for short switches, but retire it after sustained
     // copies, one-pass draws or pans that only need the black background.
     fn finish_direct(&mut self) -> ID3D11Texture2D {
@@ -452,11 +476,12 @@ impl Scaler {
                 self.release_scratch();
             }
         }
-        self.output.0.clone()
+        self.output.as_ref().expect("drawn").0.clone()
     }
 
     /// Scales the `content` region of `source` into `dest` of the output and returns the output,
-    /// which the next call draws over. Negative origins and partial clipping
+    /// which the next call draws over. The first call, and the first after `release_output`,
+    /// allocates the output. Negative origins and partial clipping
     /// are allowed. A zero width or height clears the output to opaque black.
     /// Reversed rectangles, edges outside D3D11 viewport bounds and widths
     /// above 16384 return `E_INVALIDARG` without drawing.
@@ -465,12 +490,14 @@ impl Scaler {
         // A minimized or thin letterbox can round down to zero. Like an
         // offscreen pan, validate the input and clear every time: the caller
         // may have modified the previous output. Never synthesize a strip.
-        if outside_target(dest, self.output.2) || extent.0 == 0 || extent.1 == 0 {
+        if outside_target(dest, self.size) || extent.0 == 0 || extent.1 == 0 {
             self.program.input_view(source)?;
+            self.ensure_output()?;
+            let view = &self.output.as_ref().expect("created").1;
             let lock = self.program.context_lock()?;
             unsafe {
                 lock.Enter();
-                self.program.context.ClearRenderTargetView(&self.output.1, &[0.0, 0.0, 0.0, 1.0]);
+                self.program.context.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
                 lock.Leave();
             }
             return Ok(self.finish_direct());
@@ -478,7 +505,7 @@ impl Scaler {
         let desc = description(source);
         let size = (desc.Width, desc.Height);
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
-        if source != &self.output.0 {
+        if self.output.as_ref().is_none_or(|(output, _)| source != output) {
             let scale = self.filter.box_scale(content, extent, desc.Format, self.format);
             if (scale.is_some() || self.filter.selects_center(content.1, extent.1))
                 && self.blit_single(source, &desc, content, dest, extent, scale)?
@@ -489,8 +516,10 @@ impl Scaler {
         // An unreadable resize must not replace a usable intermediate,
         // expand a compact crop or interrupt retirement after direct draws.
         let input = self.program.input_view(source)?;
+        self.ensure_output()?;
         self.direct_frames = 0;
-        let (output, target_view, target) = &self.output;
+        let (output, target_view) = self.output.as_ref().expect("created");
+        let target = &self.size;
         // Render only a target-width window (rounded to a pixel pair). Pan by shifting
         // the sample origin, not by reallocating, and keep the original sampling scale.
         let width = extent.0.min(target.0.next_multiple_of(2));
@@ -568,10 +597,9 @@ impl Scaler {
         (width, height): (u32, u32),
         box_scale: Option<(f32, f32)>,
     ) -> Result<bool> {
-        let (output, view, size) = &self.output;
         // The output's creation parameters never change. Only the caller's
         // frame needs a per-call descriptor query.
-        let dst = texture_desc(*size, self.format);
+        let dst = texture_desc(self.size, self.format);
         let resize = (width, height) != content;
         if resize && box_scale.is_none() {
             // Direct FP16 output preserves horizontal rounding. For UNORM8
@@ -620,6 +648,9 @@ impl Scaler {
             } else {
                 (1.0, 1.0, 1.0)
             };
+            let input = self.program.input_view(source)?;
+            self.ensure_output()?;
+            let view = &self.output.as_ref().expect("created").1;
             let setup = |c: &ID3D11DeviceContext| unsafe {
                 if !fills {
                     c.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 1.0]);
@@ -634,7 +665,7 @@ impl Scaler {
                 self.pass.bind(c, values);
             };
             let dest_view = viewport(dest.left, dest.top, (width, height));
-            self.program.draw(source, setup, &[(0, view, dest_view)])?;
+            self.program.draw_view(input, setup, &[(0, view, dest_view)])?;
             // Don't allocate a replacement just to convert this frame.
             if (resize || clipped || self.capacity != (0, 0)) && !middle_fits(self.capacity, between) {
                 self.middle = None;
@@ -642,6 +673,8 @@ impl Scaler {
             }
             return Ok(true);
         }
+        self.ensure_output()?;
+        let (output, view) = self.output.as_ref().expect("created");
         let c = &self.program.context;
         unsafe {
             let lock = self.program.context_lock()?;
@@ -907,22 +940,13 @@ impl Program {
         cached(&self.multithread, || self.context.cast())
     }
 
-    /// Runs pixel shader `i` into each `(i, target, viewport)` with `source` bound to t0.
-    fn draw(
-        &self,
-        source: &ID3D11Texture2D,
-        setup: impl FnOnce(&ID3D11DeviceContext),
-        passes: &[(usize, &ID3D11RenderTargetView, D3D11_VIEWPORT)],
-    ) -> Result<()> {
-        self.draw_view(self.input_view(source)?, setup, passes)
-    }
-
     fn input_view(&self, source: &ID3D11Texture2D) -> Result<ID3D11ShaderResourceView> {
         let mut input = None;
         unsafe { self.device.CreateShaderResourceView(source, None, Some(&mut input))? };
         created(input)
     }
 
+    /// Runs pixel shader `i` into each `(i, target, viewport)` with `input` bound to t0.
     fn draw_view(
         &self,
         input: ID3D11ShaderResourceView,

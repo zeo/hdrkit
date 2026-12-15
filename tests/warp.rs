@@ -997,6 +997,56 @@ fn scratch_retires_on_pause_or_a_long_copy_run_and_resizing_resumes() {
 }
 
 #[test]
+fn released_outputs_stay_with_their_holders_and_the_next_frame_allocates_anew() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    // Sizes and formats are still checked when the scaler is created.
+    assert!(Scaler::new(&gpu.0, Filter::Area, (0, 4), format).is_err());
+    assert!(Scaler::new(&gpu.0, Filter::Area, (4, D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION + 1), format).is_err());
+    let mut scaler = Scaler::new(&gpu.0, Filter::Lanczos, (4, 4), format).unwrap();
+    let full = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+    let hidden = RECT { left: 4, top: 0, right: 8, bottom: 4 };
+    let invalid = staging_input(&gpu.0);
+    let large = upload(&gpu.0, (8, 8), format, &[90; 8 * 8 * 4]);
+    let small = upload(&gpu.0, (4, 4), format, &[240; 64]);
+    let rgba = upload(&gpu.0, (4, 4), DXGI_FORMAT_R8G8B8A8_UNORM, &[200; 64]);
+    let black = [0, 0, 0, 255].repeat(16);
+    // Nothing is allocated before a frame draws, and a rejected frame allocates nothing.
+    assert!(!scaler.release_output());
+    for dest in [full, hidden] {
+        assert!(scaler.apply(&invalid, (4, 4), dest).is_err());
+    }
+    assert!(!scaler.release_output());
+    let first = scaler.apply(&large, (8, 8), full).unwrap();
+    assert_eq!(first, scaler.apply(&large, (8, 8), full).unwrap());
+    let mut held = vec![(first, vec![90; 64])];
+    // After a release, two passes, a copy, one shader pass and a clear each draw
+    // into a new output and keep returning it. Earlier outputs keep their pixels.
+    for (source, content, dest, expected) in [
+        (&large, (8, 8), full, vec![90; 64]),
+        (&small, (4, 4), full, vec![240; 64]),
+        (&rgba, (4, 4), full, vec![200; 64]),
+        (&large, (8, 8), hidden, black.clone()),
+    ] {
+        assert!(scaler.release_output());
+        assert!(!scaler.release_output());
+        let output = scaler.apply(source, content, dest).unwrap();
+        assert!(held.iter().all(|(old, _)| old != &output));
+        assert_eq!(output, scaler.apply(source, content, dest).unwrap());
+        held.push((output, expected));
+    }
+    for (texture, expected) in &held {
+        check_pixels(&gpu, texture, 16, expected);
+    }
+    // A released output is an ordinary input, even for a direct copy.
+    assert!(scaler.release_output());
+    let copied = scaler.apply(&held[2].0, (4, 4), full).unwrap();
+    check_pixels(&gpu, &copied, 16, &[240; 64]);
+    // Releasing the output leaves the intermediate to `release_scratch`.
+    assert!(scaler.release_scratch());
+}
+
+#[test]
 fn invalid_scaler_destinations_preserve_output_and_scratch_retirement() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;

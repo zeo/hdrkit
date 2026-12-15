@@ -16,7 +16,7 @@ Tall portrait crops can use a shorter intermediate when it saves at least half t
 
 For a smaller window in a larger capture texture, `tonemap.apply_content(&frame, (width, height))` converts just the top-left content without scaling. A 1920×1080 window in a 3840×2160 pool needs a quarter of the output pixels and BGRA storage. Each dimension is clamped to the source with a minimum of one pixel. Changing output dimensions reallocates the target; use `tonemap.apply(&frame)` for a fixed full-frame output during continuous resizing.
 
-When capture pauses, `scaler.release_scratch()` drops the intermediate texture and both views without invalidating the current output. The next two-pass resize allocates scratch on demand. A fully offscreen pan or a destination rounded down to zero width or height clears the output to opaque black without drawing. One-pixel destinations still render. Reversed edges, coordinates outside D3D11 viewport bounds and widths over 16384 return `E_INVALIDARG` without changing the previous output. The scaler also releases unused scratch after 60 consecutive frames that only need a copy, a single pass or a clear. The driver may retain storage while submitted draws finish.
+When capture pauses, `scaler.release_scratch()` drops the intermediate texture and both views without invalidating the current output. The next two-pass resize allocates scratch on demand. For a longer pause, `scaler.release_output()` also drops the output texture; a caller that still holds the last frame keeps it, and the next `apply` allocates a new output and returns that one from then on. A new scaler checks its size and format but allocates its output on the first frame, so constructing one ahead of time costs no texture. A fully offscreen pan or a destination rounded down to zero width or height clears the output to opaque black without drawing. One-pixel destinations still render. Reversed edges, coordinates outside D3D11 viewport bounds and widths over 16384 return `E_INVALIDARG` without changing the previous output. The scaler also releases unused scratch after 60 consecutive frames that only need a copy, a single pass or a clear. The driver may retain storage while submitted draws finish.
 
 If you keep both converters across long output-mode switches, call `pq.release_targets()` when leaving HDR or `tonemap.release_target()` when leaving SDR. Both retain their shaders. At 3840×2160 the tightly packed payload is 24,883,200 bytes per P010 target and 33,177,600 bytes for BGRA. Encoder-held textures remain valid and still take space. Resuming allocates one target per call until the original ring is full, so skip this tradeoff for rapid switches or when you need allocation-free resume.
 
@@ -55,13 +55,13 @@ To report process memory, Rust heap use and program creation time from a fresh p
 cargo test --release --test footprint -- --nocapture
 ```
 
-To report the process memory of Clip's HDR10 and H.264 pipelines at 1080p and 4K (constructed, first frame, steady state, paused and dropped) on Windows:
+To report the memory of Clip's HDR10 and H.264 pipelines at 1080p and 4K (constructed, first frame, steady state, paused, output released and dropped) on Windows:
 
 ```
 cargo test --release --test frame_footprint -- --nocapture
 ```
 
-WARP keeps textures in system memory, so these private bytes include every target. A hardware driver places most of them in video memory instead.
+WARP keeps textures in system memory, so these private bytes include every target. A hardware driver places most of them in video memory instead: set `HDRKIT_FOOTPRINT_ADAPTER=hardware` to run on the default GPU, and read the video memory figure printed after each slash.
 
 To compare warm FP16 bilinear sessions on Windows:
 

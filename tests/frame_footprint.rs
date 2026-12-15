@@ -1,9 +1,11 @@
-//! Process memory of Clip's recording pipelines at 1080p and 4K on WARP: constructed, after the
-//! first frame, in steady state and paused with every converter's targets released. WARP keeps
-//! textures in system memory, so private bytes include them. A hardware driver puts most of them
-//! in video memory instead. Each case gets a fresh device, and every sample first unbinds state,
-//! waits for WARP and trims the device, so deferred destruction can't carry memory between
-//! phases. This is its own binary so no other test runs in the process.
+//! Memory of Clip's recording pipelines at 1080p and 4K: constructed, after the first frame, in
+//! steady state, paused with the releasable targets dropped, with the scaler output dropped too,
+//! and after drop. WARP keeps textures in system memory, so its private bytes include them. Set
+//! HDRKIT_FOOTPRINT_ADAPTER=hardware to run on the default GPU, where DXGI's video memory count
+//! (printed after a slash when the adapter reports one) holds most of them instead. Each case
+//! gets a fresh device, and every sample first unbinds state, waits for the device twice and
+//! trims it, so deferred destruction can't carry memory between phases. This is its own binary
+//! so no other test runs in the process.
 //! Run with `cargo test --release --test frame_footprint -- --nocapture`.
 
 use std::io::Write;
@@ -11,10 +13,13 @@ use std::time::Instant;
 
 use hdrkit::windows::core::Interface;
 use hdrkit::windows::Win32::Foundation::{HMODULE, RECT, S_OK};
-use hdrkit::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+use hdrkit::windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use hdrkit::windows::Win32::Graphics::Direct3D11::*;
 use hdrkit::windows::Win32::Graphics::Dxgi::Common::*;
-use hdrkit::windows::Win32::Graphics::Dxgi::IDXGIDevice3;
+use hdrkit::windows::Win32::Graphics::Dxgi::{
+    IDXGIAdapter3, IDXGIDevice, IDXGIDevice3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO,
+};
 use hdrkit::windows::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -27,22 +32,64 @@ const FILTER: Filter = Filter::Area;
 const IN_FLIGHT: usize = 6;
 const FRAMES: usize = 10;
 
-fn private_kib() -> isize {
+#[derive(Clone, Copy)]
+struct Sample {
+    private_kib: isize,
+    // DXGI's count for this process, where the adapter reports one.
+    video_kib: Option<isize>,
+}
+
+impl std::ops::Sub for Sample {
+    type Output = Self;
+
+    fn sub(self, base: Self) -> Self {
+        Self {
+            private_kib: self.private_kib - base.private_kib,
+            video_kib: self.video_kib.zip(base.video_kib).map(|(a, b)| a - b),
+        }
+    }
+}
+
+impl std::fmt::Display for Sample {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.private_kib)?;
+        match self.video_kib {
+            Some(video) => write!(f, "/{video}"),
+            None => Ok(()),
+        }
+    }
+}
+
+fn sample(device: &ID3D11Device) -> Sample {
     let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
     let size = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
     let ok = unsafe {
         K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size)
     };
     assert!(ok.as_bool());
-    (counters.PrivateUsage / 1024) as isize
+    let video = || unsafe {
+        let adapter = device.cast::<IDXGIDevice>()?.GetAdapter()?.cast::<IDXGIAdapter3>()?;
+        let mut total = 0;
+        for group in [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL] {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            adapter.QueryVideoMemoryInfo(0, group, &mut info)?;
+            total += info.CurrentUsage;
+        }
+        hdrkit::windows::core::Result::Ok((total / 1024) as isize)
+    };
+    Sample { private_kib: (counters.PrivateUsage / 1024) as isize, video_kib: video().ok() }
 }
 
-fn warp() -> (ID3D11Device, ID3D11DeviceContext) {
+// WARP by default, so CI can run it. Set HDRKIT_FOOTPRINT_ADAPTER=hardware to measure the
+// default GPU instead, where the video memory count is the one to read.
+fn device() -> (ID3D11Device, ID3D11DeviceContext) {
+    let hardware = std::env::var("HDRKIT_FOOTPRINT_ADAPTER").is_ok_and(|v| v.eq_ignore_ascii_case("hardware"));
+    let driver = if hardware { D3D_DRIVER_TYPE_HARDWARE } else { D3D_DRIVER_TYPE_WARP };
     let (mut device, mut context) = (None, None);
     unsafe {
         D3D11CreateDevice(
             None,
-            D3D_DRIVER_TYPE_WARP,
+            driver,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             None,
@@ -56,35 +103,37 @@ fn warp() -> (ID3D11Device, ID3D11DeviceContext) {
     (device.unwrap(), context.unwrap())
 }
 
-// Unbind everything, submit, wait for WARP and trim, so deferred destruction settles. The
-// converters bind all the state they use on every draw.
+// Unbind everything, submit and wait twice (the runtime destroys released resources after the
+// work that used them completes), then trim. The converters bind all their state on every draw.
 fn settle(device: &ID3D11Device, context: &ID3D11DeviceContext) {
     let mut event = None;
     let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
     unsafe { device.CreateQuery(&desc, Some(&mut event)).unwrap() };
     let event = event.unwrap();
-    unsafe {
-        context.ClearState();
-        context.End(&event);
-        context.Flush();
-    }
-    let start = Instant::now();
-    loop {
-        // A null destination and zero bytes request status only; S_FALSE means not ready.
-        let status =
-            unsafe { (context.vtable().GetData)(context.as_raw(), event.as_raw(), std::ptr::null_mut(), 0, 0) };
-        status.ok().unwrap();
-        if status == S_OK {
-            break;
+    unsafe { context.ClearState() };
+    for _ in 0..2 {
+        unsafe {
+            context.End(&event);
+            context.Flush();
         }
-        assert!(start.elapsed().as_secs() < 60, "WARP event did not complete");
-        std::thread::yield_now();
+        let start = Instant::now();
+        loop {
+            // A null destination and zero bytes request status only; S_FALSE means not ready.
+            let status =
+                unsafe { (context.vtable().GetData)(context.as_raw(), event.as_raw(), std::ptr::null_mut(), 0, 0) };
+            status.ok().unwrap();
+            if status == S_OK {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 60, "the device did not complete its work");
+            std::thread::yield_now();
+        }
     }
     unsafe { device.cast::<IDXGIDevice3>().unwrap().Trim() };
 }
 
-// A capture-pool-like scRGB frame. Its contents don't change the footprint.
-fn capture(device: &ID3D11Device, size: (u32, u32)) -> ID3D11Texture2D {
+// A capture-pool-like scRGB frame, written once so its memory is committed before the base sample.
+fn capture(device: &ID3D11Device, context: &ID3D11DeviceContext, size: (u32, u32)) -> ID3D11Texture2D {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: size.0,
         Height: size.1,
@@ -93,11 +142,16 @@ fn capture(device: &ID3D11Device, size: (u32, u32)) -> ID3D11Texture2D {
         Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
         ..Default::default()
     };
-    let mut texture = None;
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)).unwrap() };
+    let (mut texture, mut view) = (None, None);
+    unsafe {
+        device.CreateTexture2D(&desc, None, Some(&mut texture)).unwrap();
+        let texture = texture.as_ref().unwrap();
+        device.CreateRenderTargetView(texture, None, Some(&mut view)).unwrap();
+        context.ClearRenderTargetView(view.as_ref().unwrap(), &[0.5, 0.5, 0.5, 1.0]);
+    }
     texture.unwrap()
 }
 
@@ -137,7 +191,7 @@ impl Pipeline {
         }
     }
 
-    // Everything a paused recording can give back without dropping the pipeline.
+    // What a paused recording could give back before `Scaler::release_output` existed.
     fn pause(&mut self) {
         self.scaler.release_scratch();
         match &mut self.encode {
@@ -165,51 +219,54 @@ fn recording_footprint_at_1080p_and_4k() {
     ];
     let mut out = std::io::stdout().lock();
     for (source, output, hdr10) in cases {
-        let (device, context) = warp();
-        let frame = capture(&device, source);
+        let (device, context) = device();
+        let frame = capture(&device, &context, source);
         settle(&device, &context);
-        let base = private_kib();
+        let base = sample(&device);
+        let at = |device: &ID3D11Device, context: &ID3D11DeviceContext| {
+            settle(device, context);
+            sample(device) - base
+        };
 
         let mut pipeline = Pipeline::new(&device, output, hdr10);
-        settle(&device, &context);
-        let constructed = private_kib() - base;
+        let constructed = at(&device, &context);
 
         let clock = Instant::now();
         let first = pipeline.convert(&frame, source);
-        settle(&device, &context);
+        let after_first = at(&device, &context);
         let first_ms = clock.elapsed().as_secs_f64() * 1e3;
-        let after_first = private_kib() - base;
         drop(first);
 
         // An encoder may hold every in-flight frame at once.
         let held: Vec<_> = (0..FRAMES).map(|_| pipeline.convert(&frame, source)).collect();
-        settle(&device, &context);
-        let steady = private_kib() - base;
+        let steady = at(&device, &context);
         drop(held);
 
         pipeline.pause();
-        settle(&device, &context);
-        let paused = private_kib() - base;
+        let paused = at(&device, &context);
+        // Everything the pipeline owns is gone now; only shaders and constants remain.
+        pipeline.scaler.release_output();
+        let released = at(&device, &context);
 
         drop(pipeline);
-        settle(&device, &context);
-        let dropped = private_kib() - base;
+        let dropped = at(&device, &context);
 
-        // Tightly packed bytes of what the pipeline keeps: the scaler output and the P010 ring,
-        // or the source-sized tonemap target. Scratch and driver overhead are extra.
+        // Tightly packed bytes of the targets: the scaler output and the P010 ring, or the
+        // scaler output and the source-sized tonemap target. Scratch and driver overhead are extra.
         let (w, h) = (output.0 as usize * output.1 as usize, source.0 as usize * source.1 as usize);
         let packed = if hdr10 { w * 8 + IN_FLIGHT * w * 3 } else { w * 4 + h * 4 };
         let _ = writeln!(
             out,
-            "frame footprint {}x{} -> {}x{} {}: private KiB constructed {constructed}, first frame \
-             {after_first} ({first_ms:.1} ms), steady {steady}, paused {paused}, dropped {dropped}; \
-             packed targets {} KiB",
+            "frame footprint {}x{} -> {}x{} {}: KiB (private[/video]) constructed {constructed}, first \
+             frame {after_first} ({first_ms:.1} ms), steady {steady}, paused {paused}, output released \
+             {released}, dropped {dropped}; packed targets {} KiB, scaler output {} KiB",
             source.0,
             source.1,
             output.0,
             output.1,
             if hdr10 { "hdr10" } else { "sdr" },
             packed / 1024,
+            w * if hdr10 { 8 } else { 4 } / 1024,
         );
     }
 }
