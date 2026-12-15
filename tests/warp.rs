@@ -1528,13 +1528,21 @@ fn a_vertical_crop_matches_the_filter_edges_of_the_full_image() {
     }
 }
 
+// The low byte of each channel repeats every 256 pixels. Keep the phase across rows.
+fn desktop_pattern(size: (u32, u32)) -> Vec<u8> {
+    let tile: [[u8; 4]; 256] = std::array::from_fn(|i| [i as u8, (i * 13) as u8, (i * 37) as u8, (i * 59) as u8]);
+    let count = (size.0 * size.1) as usize;
+    let mut bytes = tile.as_flattened().repeat(count.div_ceil(tile.len()));
+    bytes.truncate(count * 4);
+    bytes
+}
+
 #[test]
 fn a_tall_crop_keeps_its_fractional_phase_and_can_expand_for_a_stretch() {
     let gpu = warp();
     let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
     let size = (31, 129);
-    let pixels: Vec<_> =
-        (0..31 * 129).flat_map(|i| [i as u8, (i * 13) as u8, (i * 37) as u8, (i * 59) as u8]).collect();
+    let pixels = desktop_pattern(size);
     let source = upload(&gpu.0, size, DXGI_FORMAT_B8G8R8A8_UNORM, &pixels);
     let tall = RECT { left: 0, top: 0, right: 96, bottom: 400 };
     let stretch = RECT { bottom: 30, ..tall };
@@ -1656,8 +1664,7 @@ fn bilinear_desktop_reduction_matches_clamped_reference_on_both_axes() {
         [(1366, 768, 1280, 720, true), (4096, 8, 4095, 5, false), (8, 4096, 5, 4095, false)]
     {
         let size = (width, height);
-        let pixels: Vec<_> =
-            (0..width * height).flat_map(|i| [i as u8, (i * 13) as u8, (i * 37) as u8, (i * 59) as u8]).collect();
+        let pixels = desktop_pattern(size);
         let source = upload(&gpu.0, size, format, &pixels);
         let reference = upload_with_extra_mip(&gpu.0, size, format, &pixels, true);
         let rect = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
