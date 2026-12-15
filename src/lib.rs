@@ -303,25 +303,27 @@ float4 weightedPair(float4 a, float4 b, float first, float step) {
 float4 resample(float4 position : SV_Position) : SV_Target {
     if ((FILTER == 0 || FILTER == 1) && limit.y < 0) {
         // Area's offset includes half a pixel, so this gives the left/top
-        // edge. Bilinear instead needs the two texels straddling each
-        // exact integer center. Round to FP16 between axes in both cases.
+        // edge. For bilinear, floor(center - 0.5) gives the left/top
+        // sample and its fractional part gives the right/bottom weight.
         float2 edge = (position.xy - offset) * scale;
-        if (FILTER == 0) edge -= 1;
+        if (FILTER == 0) edge -= 0.5;
         int3 p = int3(edge, 0);
         float4 tl = frame.Load(p);
         float4 tr = frame.Load(p, int2(1, 0));
         float4 bl = frame.Load(p, int2(0, 1));
         float4 br = frame.Load(p, int2(1, 1));
-        [branch] if (FILTER == 0 || scale.x == 2) {
+        [branch] if (scale.x != 1.5) {
             float4 a = averagePair(tl, tr);
             float4 b = averagePair(bl, br);
             return averagePair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)));
         }
-        // At 3:2, adjacent outputs share half of the middle texel.
+        // At 3:2, Area covers 1.5 texels. Bilinear alternates 3:1
+        // and 1:3 weights summing to one. Keep FP16 rounding between axes.
+        float step = FILTER == 0 ? 1 : scale.x;
         float2 first = 1 - frac(edge);
-        float4 a = weightedPair(tl, tr, first.x, scale.x);
-        float4 b = weightedPair(bl, br, first.x, scale.x);
-        return weightedPair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)), first.y, scale.y);
+        float4 a = weightedPair(tl, tr, first.x, step);
+        float4 b = weightedPair(bl, br, first.x, step);
+        return weightedPair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)), first.y, step);
     }
     float2 pixel = position.xy - offset;
     precise float c = dot(pixel * scale.xx, axis);
@@ -402,14 +404,14 @@ impl Filter {
         // adding are equivalent. Keep the common halving case division-free.
         if fits(2, 1) {
             Some(2.0)
+        } else if fits(3, 2) {
+            Some(1.5)
         } else if self == Self::Bilinear {
             if dest.1 > source.1 / 4 {
                 return None;
             }
             let step = source.1.checked_div(dest.1)?;
             (step.is_multiple_of(2) && fits(step, 1)).then_some(step as f32)
-        } else if fits(3, 2) {
-            Some(1.5)
         } else {
             None
         }

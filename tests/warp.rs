@@ -28,10 +28,20 @@ fn warp() -> (ID3D11Device, ID3D11DeviceContext) {
 }
 
 fn upload(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT, bytes: &[u8]) -> ID3D11Texture2D {
+    upload_with_extra_mip(device, size, format, bytes, false)
+}
+
+fn upload_with_extra_mip(
+    device: &ID3D11Device,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    bytes: &[u8],
+    extra_mip: bool,
+) -> ID3D11Texture2D {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: size.0,
         Height: size.1,
-        MipLevels: 1,
+        MipLevels: 1 + u32::from(extra_mip),
         ArraySize: 1,
         Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -45,7 +55,10 @@ fn upload(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT, bytes: &
         SysMemSlicePitch: 0,
     };
     let mut texture = None;
-    unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)).unwrap() };
+    // If requested, initialize the unused smaller mip from the same
+    // top-left rows and row pitch. Scaler loads only mip zero.
+    let levels = [data; 2];
+    unsafe { device.CreateTexture2D(&desc, Some(levels.as_ptr()), Some(&mut texture)).unwrap() };
     texture.unwrap()
 }
 
@@ -445,7 +458,10 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
         (Filter::Bilinear, bgra, (8, 8), inset, 1),
         (Filter::Bilinear, rgba, (8, 8), inset, 1),
         (Filter::Bilinear, fp16, (8, 8), inset, 1),
-        (Filter::Bilinear, bgra, (6, 6), inset, 2),
+        (Filter::Bilinear, bgra, (6, 6), inset, 1),
+        (Filter::Bilinear, rgba, (6, 6), inset, 1),
+        (Filter::Bilinear, fp16, (6, 6), inset, 1),
+        (Filter::Bilinear, bgra, (6, 5), inset, 2),
         (Filter::Bilinear, bgra, (8, 7), inset, 2),
         (Filter::Bilinear, bgra, (8, 8), small, 1),
         (Filter::Bilinear, fp16, (8, 8), small, 1),
@@ -953,17 +969,16 @@ fn box_reductions_preserve_horizontal_fp16_rounding() {
     let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
     let pixels: Vec<_> =
         (0..17 * 11u8).flat_map(|i| [i.wrapping_mul(13), 255 - i, i.wrapping_mul(i), i.wrapping_mul(7)]).collect();
-    // Duplicate each row: unequal x/y steps force both passes, but
-    // give the same relative weights to the two horizontal FP16 results.
-    let doubled: Vec<_> = pixels.chunks(17 * 4).flat_map(|row| row.iter().chain(row)).copied().collect();
     for (from, to) in [(bgra, bgra), (rgba, bgra), (bgra, rgba), (rgba, fp)] {
         let row_bytes = 10 * if to == fp { 8 } else { 4 };
         let src = upload(&gpu.0, (17, 11), from, &pixels);
-        let tall = upload(&gpu.0, (17, 22), from, &doubled);
+        // A second mip forces the two-pass reference without changing
+        // the texels, sample phases or destination.
+        let reference_src = upload_with_extra_mip(&gpu.0, (17, 11), from, &pixels, true);
         for (filter, width, height, columns, rows) in [
             (Filter::Area, 16, 10, 8, 5),
             (Filter::Area, 12, 9, 8, 6),
-            // Bilinear samples the two central rows, even at 4:1 and 6:1.
+            (Filter::Bilinear, 12, 9, 8, 6),
             (Filter::Bilinear, 16, 10, 8, 5),
             (Filter::Bilinear, 16, 8, 4, 2),
             (Filter::Bilinear, 12, 6, 2, 1),
@@ -974,10 +989,12 @@ fn box_reductions_preserve_horizontal_fp16_rounding() {
                     continue;
                 }
                 let dest = RECT { left, top, right: left + columns, bottom: top + rows };
-                let reference = scaler.apply(&tall, (width, height * 2), dest).unwrap();
+                let reference = scaler.apply(&reference_src, (width, height), dest).unwrap();
+                assert!(scaler.release_scratch(), "reference must use two passes");
                 let (bytes, pitch) = read(&gpu, &reference);
                 let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..row_bytes]).copied().collect();
                 let output = scaler.apply(&src, (width, height), dest).unwrap();
+                assert!(!scaler.release_scratch(), "direct reduction allocated scratch");
                 check_pixels(&gpu, &output, row_bytes, &expected);
             }
         }
