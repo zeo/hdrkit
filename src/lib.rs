@@ -606,7 +606,9 @@ impl Scaler {
     // Keep scratch for short switches, but retire it after sustained
     // copies, one-pass draws or pans that only need the black background.
     fn finish_direct(&mut self) -> ID3D11Texture2D {
-        if self.middle.is_some() {
+        // A smaller direct frame may have evicted the texture already.
+        // Still age out the full-height hint after a sustained switch.
+        if self.middle.is_some() || self.expanded {
             self.direct_frames += 1;
             if self.direct_frames == 60 {
                 self.release_scratch();
@@ -1686,6 +1688,47 @@ mod tests {
                 let (first, rows) = horizontal_rows(source, dest, 1080);
                 assert!(rows > 0 && rows <= capacity && first + rows <= source);
             }
+        }
+    }
+
+    #[test]
+    fn direct_frames_retire_the_expansion_hint_even_after_early_eviction() {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+
+        let mut device = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        let device = device.unwrap();
+        let portrait = texture(&device, (31, 129), DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let landscape = texture(&device, (96, 30), DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let tall = RECT { left: 0, top: -183, right: 96, bottom: 217 };
+        let flat = RECT { top: 0, bottom: 30, ..tall };
+        let mut scaler = Scaler::new(&device, Filter::Bilinear, (96, 30), DXGI_FORMAT_R16G16B16A16_FLOAT).unwrap();
+        scaler.apply(&portrait, (31, 129), tall).unwrap();
+        let compact = scaler.middle_rows;
+        assert!(compact < 129);
+        for count in [59, 60, 61] {
+            scaler.apply(&portrait, (31, 129), flat).unwrap();
+            assert_eq!(scaler.middle_rows, 129);
+            for _ in 0..count {
+                scaler.apply(&landscape, (96, 30), flat).unwrap();
+                assert!(scaler.middle.is_none());
+            }
+            scaler.apply(&portrait, (31, 129), tall).unwrap();
+            assert_eq!(scaler.middle_rows, if count < 60 { 129 } else { compact });
         }
     }
 

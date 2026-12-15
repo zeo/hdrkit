@@ -1380,6 +1380,14 @@ fn a_tall_crop_keeps_its_fractional_phase_and_can_expand_for_a_stretch() {
         check_pixels(&gpu, &resumed, stride, &resume);
         let stretched_again = crop.apply(&source, size, stretch).unwrap();
         check_pixels(&gpu, &stretched_again, stride, &expected);
+        if filter == Filter::Bilinear {
+            let desktop = upload(&gpu.0, (96, 30), DXGI_FORMAT_B8G8R8A8_UNORM, &[127; 96 * 30 * 4]);
+            for _ in 0..60 {
+                crop.apply(&desktop, (96, 30), stretch).unwrap();
+            }
+            let resumed = crop.apply(&source, size, RECT { top: -183, bottom: 217, ..tall }).unwrap();
+            check_pixels(&gpu, &resumed, stride, &resume);
+        }
     }
 }
 
