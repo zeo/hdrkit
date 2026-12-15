@@ -287,7 +287,16 @@ float weight(float d, float k) {
     return x < 3 ? 3 * sin(PI * x) * sin(PI * x / 3) / (PI * PI * x * x) : 0;
 }
 
+float4 bilinearPair(float4 a, float4 b, float first) {
+    // Preserve the two-pass accumulation order, including its initial
+    // positive zero. Multiplying a by its weight alone can keep -0.
+    precise float4 taps = mad(first, a, 0);
+    taps = mad(1 - first, b, taps);
+    return taps;
+}
+
 float4 averagePair(float4 a, float4 b) {
+    if (FILTER == 0) return bilinearPair(a, b, 0.5);
     // Keep the second tap first in the mad, and preserve the Area loop's
     // initial positive zero when both samples are negative zero.
     precise float4 sum = mad(1, b, a);
@@ -296,6 +305,7 @@ float4 averagePair(float4 a, float4 b) {
 }
 
 float4 weightedPair(float4 a, float4 b, float first, float step) {
+    if (FILTER == 0) return bilinearPair(a, b, first);
     precise float4 sum = mad(step - first, b, first * a);
     return sum / step;
 }
@@ -319,11 +329,10 @@ float4 resample(float4 position : SV_Position) : SV_Target {
         }
         // At 3:2, Area covers 1.5 texels. Bilinear alternates 3:1
         // and 1:3 weights summing to one. Keep FP16 rounding between axes.
-        float step = FILTER == 0 ? 1 : scale.x;
         float2 first = 1 - frac(edge);
-        float4 a = weightedPair(tl, tr, first.x, step);
-        float4 b = weightedPair(bl, br, first.x, step);
-        return weightedPair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)), first.y, step);
+        float4 a = weightedPair(tl, tr, first.x, scale.x);
+        float4 b = weightedPair(bl, br, first.x, scale.x);
+        return weightedPair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)), first.y, scale.y);
     }
     float2 pixel = position.xy - offset;
     precise float c = dot(pixel * scale.xx, axis);
@@ -400,8 +409,7 @@ impl Filter {
         }
         let fits = |n, d| dest.1.checked_mul(n) == Some(source.1 * d) && dest.0.checked_mul(n) == Some(source.0 * d);
         // For any even integer step, bilinear lands midway between texels.
-        // On UNORM input, averaging and multiplying each tap by 0.5 before
-        // adding are equivalent. Keep the common halving case division-free.
+        // Keep the common halving case division-free.
         if fits(2, 1) {
             Some(2.0)
         } else if fits(3, 2) {
@@ -616,7 +624,7 @@ impl Scaler {
         let clipped = visible != dest;
         let fills = visible == target;
         let whole = !resize && !clipped && fills && content == (src.Width, src.Height);
-        let allow_fp16 = whole || (self.filter == Filter::Area && box_scale == Some(2.0));
+        let allow_fp16 = whole || box_scale == Some(2.0) || (self.filter == Filter::Bilinear && box_scale.is_some());
         if visible.left >= visible.right
             || visible.top >= visible.bottom
             || !can_blit(src, &dst, allow_fp16, self.filter)
@@ -1106,7 +1114,8 @@ impl Pq {
     }
 }
 
-// FP16 inputs need either a whole-frame copy or exact Area halving.
+// FP16 inputs need a whole-frame copy, exact Area halving or a direct
+// bilinear pair with the same tap order as the two-pass shader.
 // A partial 1:1 kernel can affect signed zero, and at 3:2 even zero-weight
 // neighbors can propagate nonfinite samples.
 fn can_blit(src: &D3D11_TEXTURE2D_DESC, dst: &D3D11_TEXTURE2D_DESC, allow_fp16: bool, filter: Filter) -> bool {

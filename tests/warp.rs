@@ -500,7 +500,10 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
         (Filter::Area, fp16, (8, 8), 1),
         (Filter::Area, fp16, (8, 7), 2),
         (Filter::Area, bgra, (8, 8), 2),
-        (Filter::Bilinear, fp16, (8, 8), 2),
+        (Filter::Bilinear, fp16, (8, 8), 1),
+        (Filter::Bilinear, fp16, (6, 6), 1),
+        (Filter::Bilinear, fp16, (8, 7), 2),
+        (Filter::Bilinear, bgra, (8, 8), 2),
     ] {
         let mut scaler = Scaler::new(device, filter, (8, 8), format).unwrap();
         assert_eq!(draws(&mut scaler, &hdr, content, inset), triangles, "{filter:?} {format:?} {content:?}");
@@ -998,6 +1001,33 @@ fn box_reductions_preserve_horizontal_fp16_rounding() {
                 check_pixels(&gpu, &output, row_bytes, &expected);
             }
         }
+    }
+}
+
+#[test]
+fn bilinear_scrgb_reductions_preserve_signed_zero_and_nonfinite_results() {
+    let gpu = warp();
+    let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    // At 2:1, the first channel visits all 65,536 FP16 encodings.
+    // Other channels include pairs of -0 and opposite infinities.
+    let pixels: Vec<_> = (0..=u16::MAX)
+        .flat_map(|i| [i, 0x8000, if i % 2 == 0 { 0x7c00 } else { 0xfc00 }, i.rotate_left(5)])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let src = upload(&gpu.0, (256, 256), fp, &pixels);
+    let reference = upload_with_extra_mip(&gpu.0, (256, 256), fp, &pixels, true);
+    for (width, reduced) in [(256, 128), (252, 168), (256, 64), (252, 42)] {
+        let size = (reduced, reduced);
+        let dest = RECT { left: 0, top: 0, right: reduced as i32, bottom: reduced as i32 };
+        let mut scaler = Scaler::new(&gpu.0, Filter::Bilinear, size, fp).unwrap();
+        let baseline = scaler.apply(&reference, (width, width), dest).unwrap();
+        assert!(scaler.release_scratch());
+        let (bytes, pitch) = read(&gpu, &baseline);
+        let row = reduced as usize * 8;
+        let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|r| &r[..row]).copied().collect();
+        let output = scaler.apply(&src, (width, width), dest).unwrap();
+        assert!(!scaler.release_scratch());
+        check_pixels(&gpu, &output, row, &expected);
     }
 }
 
