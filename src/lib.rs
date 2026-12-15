@@ -260,7 +260,8 @@ cbuffer Resample : register(b0) {
     // the axis this pass filters, the other passes straight through
     float2 axis;
     // Content length on this axis, then the exact area tap count:
-    // 0 for a general filter or -1 for a direct 2x2 box.
+    // 0 for a general filter, -1 for a direct average, -2 for
+    // a direct pair weighted by the sample position.
     float2 limit;
 };
 
@@ -324,13 +325,14 @@ float4 resample(float4 position : SV_Position) : SV_Target {
         float4 tr = frame.Load(p, int2(1, 0));
         float4 bl = frame.Load(p, int2(0, 1));
         float4 br = frame.Load(p, int2(1, 1));
-        [branch] if (scale.x != 1.5) {
+        [branch] if (limit.y == -1) {
             float4 a = averagePair(tl, tr);
             float4 b = averagePair(bl, br);
             return averagePair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)));
         }
-        // At 3:2, Area covers 1.5 texels. Bilinear alternates 3:1
-        // and 1:3 weights summing to one. Keep FP16 rounding between axes.
+        // Area covers 1.5 texels. Half-integer bilinear steps alternate
+        // 3:1 and 1:3 weights. At odd integer steps keep the zero-weight
+        // neighbor too: 0 * infinity must still propagate a NaN on scRGB.
         float2 first = 1 - frac(edge);
         float4 a = weightedPair(tl, tr, first.x, scale.x);
         float4 b = weightedPair(bl, br, first.x, scale.x);
@@ -405,7 +407,7 @@ impl Filter {
     }
 
     // Each axis touches just two texels per output, with exact edge positions.
-    fn box_scale(self, source: (u32, u32), dest: (u32, u32)) -> Option<f32> {
+    fn box_scale(self, source: (u32, u32), dest: (u32, u32), format: DXGI_FORMAT) -> Option<f32> {
         if !matches!(self, Self::Bilinear | Self::Area) {
             return None;
         }
@@ -417,11 +419,16 @@ impl Filter {
         } else if fits(3, 2) {
             Some(1.5)
         } else if self == Self::Bilinear {
-            if dest.1 > source.1 / 4 {
+            if dest.1 > source.1 / 2 {
                 return None;
             }
-            let step = source.1.checked_div(dest.1)?;
-            (step.is_multiple_of(2) && fits(step, 1)).then_some(step as f32)
+            // Count half-texels so every center and weight is exact.
+            // Odd integer UNORM steps already use the cheaper center path.
+            let halves = (2 * source.1).checked_div(dest.1)?;
+            if halves % 4 == 2 && format != DXGI_FORMAT_R16G16B16A16_FLOAT {
+                return None;
+            }
+            fits(halves, 2).then_some(halves as f32 * 0.5)
         } else {
             None
         }
@@ -519,7 +526,7 @@ impl Scaler {
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
         if source != &self.output.0 && dest.bottom > dest.top {
             let height = dest.bottom.abs_diff(dest.top);
-            let scale = self.filter.box_scale(content, (dest.right.abs_diff(dest.left), height));
+            let scale = self.filter.box_scale(content, (dest.right.abs_diff(dest.left), height), desc.Format);
             if (scale.is_some() || self.filter.selects_center(content.1, height))
                 && self.blit_single(source, &desc, content, dest, scale)?
             {
@@ -655,7 +662,8 @@ impl Scaler {
         let between = (width.min(dst.Width.next_multiple_of(2)), content.1);
         if resize || src.Format != dst.Format {
             let (sx, sy, taps) = if let Some(scale) = box_scale {
-                (scale, scale, -1.0)
+                let average = ((2.0 * scale) as u32).is_multiple_of(4);
+                (scale, scale, if average { -1.0 } else { -2.0 })
             } else if resize {
                 let sx = content.0 as f32 / width as f32;
                 (sx, content.1 as f32 / height as f32, self.filter.area_taps(sx, src.Format))

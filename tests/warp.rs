@@ -569,6 +569,8 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
         (Filter::Bilinear, fp16, (8, 8), small, 1),
         (Filter::Bilinear, bgra, (8, 4), small, 2),
         (Filter::Bilinear, bgra, (6, 6), small, 1),
+        (Filter::Bilinear, bgra, (5, 5), small, 1),
+        (Filter::Bilinear, rgba, (7, 7), small, 1),
         (Filter::Bilinear, rgba, (6, 2), small, 1),
         (Filter::Bilinear, fp16, (5, 6), small, 1),
         (Filter::Bilinear, bgra, (5, 6), small, 2),
@@ -1107,6 +1109,8 @@ fn box_reductions_preserve_horizontal_fp16_rounding() {
             (Filter::Area, 16, 10, 8, 5),
             (Filter::Area, 12, 9, 8, 6),
             (Filter::Bilinear, 12, 9, 8, 6),
+            (Filter::Bilinear, 15, 10, 6, 4),
+            (Filter::Bilinear, 14, 7, 4, 2),
             (Filter::Bilinear, 16, 10, 8, 5),
             (Filter::Bilinear, 16, 8, 4, 2),
             (Filter::Bilinear, 12, 6, 2, 1),
@@ -1141,7 +1145,8 @@ fn bilinear_scrgb_reductions_preserve_signed_zero_and_nonfinite_results() {
         .collect();
     let src = upload(&gpu.0, (256, 256), fp, &pixels);
     let reference = upload_with_extra_mip(&gpu.0, (256, 256), fp, &pixels, true);
-    for (width, reduced) in [(256, 128), (252, 168), (256, 64), (252, 42)] {
+    for (width, reduced) in [(256, 128), (252, 168), (250, 100), (252, 84), (252, 72), (256, 64), (250, 50), (252, 42)]
+    {
         let size = (reduced, reduced);
         let dest = RECT { left: 0, top: 0, right: reduced as i32, bottom: reduced as i32 };
         let mut scaler = Scaler::new(&gpu.0, Filter::Bilinear, size, fp).unwrap();
