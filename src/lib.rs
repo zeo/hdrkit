@@ -2,6 +2,7 @@
 //! scRGB frames to sRGB, write scRGB or sRGB frames as HDR10 P010, and resample with kernels that
 //! widen with the downscale ratio.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Every D3D11 type in this crate's API comes from this version of `windows`. Callers on another
@@ -9,7 +10,9 @@ use std::sync::{Mutex, OnceLock};
 pub use windows;
 use windows::core::{s, Error, Interface, Result, PCSTR};
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, LUID, RECT};
+use windows::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, LUID, RECT, WIN32_ERROR,
+};
 use windows::Win32::Graphics::Direct3D::Fxc::{
     D3DCompile, D3DStripShader, D3DCOMPILER_STRIP_REFLECTION_DATA, D3DCOMPILE_OPTIMIZATION_LEVEL3,
 };
@@ -85,6 +88,48 @@ fn output(monitor: HMONITOR) -> Result<DXGI_OUTPUT_DESC1> {
     Err(Error::new(DXGI_ERROR_NOT_FOUND, "the monitor is not on any adapter"))
 }
 
+// A hint about buffer capacity only. Never reuse paths, monitor identities
+// or brightness: any of those may change between capture ticks.
+fn poll_paths<T>(
+    large: &AtomicBool,
+    mut sizes: impl FnMut() -> Option<(usize, usize)>,
+    mut query: impl FnMut(
+        &mut [DISPLAYCONFIG_PATH_INFO],
+        &mut [DISPLAYCONFIG_MODE_INFO],
+    ) -> std::result::Result<usize, WIN32_ERROR>,
+    inspect: impl FnOnce(&[DISPLAYCONFIG_PATH_INFO]) -> Option<T>,
+) -> Option<T> {
+    let mut local_paths = [DISPLAYCONFIG_PATH_INFO::default(); 4];
+    let mut local_modes = [DISPLAYCONFIG_MODE_INFO::default(); 8];
+    let local = (local_paths.len(), local_modes.len());
+    // Try stack space directly on ordinary desktops. Larger ones start
+    // with an exact sizing call. Allow one retry after a measured size
+    // in case a hotplug raced the query, as before.
+    let was_large = large.load(Ordering::Relaxed);
+    for attempt in usize::from(was_large)..=2 {
+        let (n, m) = if attempt == 0 { local } else { sizes()? };
+        let overflow = n > local.0 || m > local.1;
+        let mut buffers;
+        let (paths, modes) = if overflow {
+            buffers = (vec![DISPLAYCONFIG_PATH_INFO::default(); n], vec![DISPLAYCONFIG_MODE_INFO::default(); m]);
+            (&mut buffers.0[..], &mut buffers.1[..])
+        } else {
+            (&mut local_paths[..n], &mut local_modes[..m])
+        };
+        match query(paths, modes) {
+            Ok(count) => {
+                if overflow != was_large {
+                    large.store(overflow, Ordering::Relaxed);
+                }
+                return inspect(paths.get(..count)?);
+            }
+            Err(ERROR_INSUFFICIENT_BUFFER) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 fn sdr_white(device: &[u16; 32]) -> Option<f32> {
     let header = |kind, size: usize, adapter: LUID, id| DISPLAYCONFIG_DEVICE_INFO_HEADER {
         r#type: kind,
@@ -92,39 +137,7 @@ fn sdr_white(device: &[u16; 32]) -> Option<f32> {
         adapterId: adapter,
         id,
     };
-    unsafe {
-        // Most active paths fit here with a source and target mode apiece. Still size first
-        // so larger desktops don't pay for a failed QueryDisplayConfig on every poll.
-        let mut local_paths = [DISPLAYCONFIG_PATH_INFO::default(); 4];
-        let mut local_modes = [DISPLAYCONFIG_MODE_INFO::default(); 8];
-        let mut overflow;
-        let mut retry = true;
-        let paths = loop {
-            let (mut path_count, mut mode_count) = (0, 0);
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).ok().ok()?;
-            let (n, m) = (path_count as usize, mode_count as usize);
-            let (paths, modes) = if n <= local_paths.len() && m <= local_modes.len() {
-                (&mut local_paths[..], &mut local_modes[..])
-            } else {
-                overflow = (vec![DISPLAYCONFIG_PATH_INFO::default(); n], vec![DISPLAYCONFIG_MODE_INFO::default(); m]);
-                (&mut overflow.0[..], &mut overflow.1[..])
-            };
-            let status = QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                None,
-            );
-            // The topology may change between sizing and querying. Don't loop on a busy desktop.
-            if status == ERROR_INSUFFICIENT_BUFFER && retry {
-                retry = false;
-                continue;
-            }
-            status.ok().ok()?;
-            break &paths[..path_count as usize];
-        };
+    let inspect = |paths: &[DISPLAYCONFIG_PATH_INFO]| unsafe {
         paths.iter().find_map(|path| {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: header(
@@ -153,7 +166,27 @@ fn sdr_white(device: &[u16; 32]) -> Option<f32> {
             let nits = white_level(DisplayConfigGetDeviceInfo(&mut white.header), white.SDRWhiteLevel);
             nits.filter(|n| (SCRGB_WHITE..=10_000.0).contains(n))
         })
-    }
+    };
+    static LARGE: AtomicBool = AtomicBool::new(false);
+    poll_paths(
+        &LARGE,
+        || unsafe {
+            let (mut n, mut m) = (0, 0);
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n, &mut m).ok().ok()?;
+            Some((n as usize, m as usize))
+        },
+        |paths, modes| unsafe {
+            let (mut n, mut m) = (paths.len() as u32, modes.len() as u32);
+            let status =
+                QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut n, paths.as_mut_ptr(), &mut m, modes.as_mut_ptr(), None);
+            if status.is_ok() {
+                Ok(n as usize)
+            } else {
+                Err(status)
+            }
+        },
+        inspect,
+    )
 }
 
 fn display_name(s: &[u16; 32]) -> &[u16] {
@@ -1654,6 +1687,56 @@ mod tests {
             D3D11_TEXTURE2D_DESC { BindFlags: 0, ..src },
         ] {
             assert!(!can_blit(&other, &dst, true, Filter::Area));
+        }
+    }
+
+    #[test]
+    fn hdr_polls_skip_sizing_but_read_fresh_paths_and_adapt_to_hotplug() {
+        let large = AtomicBool::new(false);
+        let poll = |n, m, id| {
+            let (mut sizing, mut queries) = (0, 0);
+            let found = poll_paths(
+                &large,
+                || {
+                    sizing += 1;
+                    Some((n, m))
+                },
+                |paths, modes| {
+                    queries += 1;
+                    if paths.len() < n || modes.len() < m {
+                        return Err(ERROR_INSUFFICIENT_BUFFER);
+                    }
+                    paths[n - 1].targetInfo.id = id;
+                    Ok(n)
+                },
+                |paths| Some((paths.len(), paths.last()?.targetInfo.id)),
+            );
+            assert_eq!(found, Some((n, id)));
+            (sizing, queries)
+        };
+        assert_eq!(poll(1, 2, 10), (0, 1));
+        assert_eq!(poll(4, 8, 11), (0, 1));
+        assert_eq!(poll(4, 9, 12), (1, 2));
+        assert_eq!(poll(6, 12, 13), (1, 1));
+        assert_eq!(poll(2, 4, 14), (1, 1));
+        assert_eq!(poll(2, 4, 15), (0, 1));
+    }
+
+    #[test]
+    fn display_poll_retries_only_insufficient_buffers_and_stays_bounded() {
+        for (error, expected) in [(ERROR_INSUFFICIENT_BUFFER, 3), (WIN32_ERROR(5), 1)] {
+            let mut queries = 0;
+            let result = poll_paths(
+                &AtomicBool::new(false),
+                || Some((5, 10)),
+                |_, _| {
+                    queries += 1;
+                    Err(error)
+                },
+                |_| Some(()),
+            );
+            assert_eq!(result, None);
+            assert_eq!(queries, expected);
         }
     }
 
