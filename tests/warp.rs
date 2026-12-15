@@ -420,6 +420,9 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
         (Filter::Bilinear, fp16, (8, 8), inset, 1),
         (Filter::Bilinear, bgra, (6, 6), inset, 2),
         (Filter::Bilinear, bgra, (8, 7), inset, 2),
+        (Filter::Bilinear, bgra, (8, 8), small, 1),
+        (Filter::Bilinear, fp16, (8, 8), small, 1),
+        (Filter::Bilinear, bgra, (8, 4), small, 2),
         (Filter::Bilinear, bgra, (6, 6), small, 1),
         (Filter::Bilinear, rgba, (6, 2), small, 1),
         (Filter::Bilinear, fp16, (5, 6), small, 1),
@@ -923,22 +926,27 @@ fn box_reductions_preserve_horizontal_fp16_rounding() {
     let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
     let pixels: Vec<_> =
         (0..17 * 11u8).flat_map(|i| [i.wrapping_mul(13), 255 - i, i.wrapping_mul(i), i.wrapping_mul(7)]).collect();
-    // Duplicate each row: a four- or three-row shrink forces both passes
-    // but gives the same relative weights to the two horizontal FP16 results.
+    // Duplicate each row: unequal x/y steps force both passes, but
+    // give the same relative weights to the two horizontal FP16 results.
     let doubled: Vec<_> = pixels.chunks(17 * 4).flat_map(|row| row.iter().chain(row)).copied().collect();
     for (from, to) in [(bgra, bgra), (rgba, bgra), (bgra, rgba), (rgba, fp)] {
         let row_bytes = 10 * if to == fp { 8 } else { 4 };
         let src = upload(&gpu.0, (17, 11), from, &pixels);
         let tall = upload(&gpu.0, (17, 22), from, &doubled);
-        for (filter, width, height, rows) in [
-            (Filter::Area, 16, 10, 5),
-            (Filter::Area, 12, 9, 6),
-            // The four-row bilinear reference samples the two central rows.
-            (Filter::Bilinear, 16, 10, 5),
+        for (filter, width, height, columns, rows) in [
+            (Filter::Area, 16, 10, 8, 5),
+            (Filter::Area, 12, 9, 8, 6),
+            // Bilinear samples the two central rows, even at 4:1 and 6:1.
+            (Filter::Bilinear, 16, 10, 8, 5),
+            (Filter::Bilinear, 16, 8, 4, 2),
+            (Filter::Bilinear, 12, 6, 2, 1),
         ] {
             let mut scaler = Scaler::new(&gpu.0, filter, (10, 7), to).unwrap();
-            for (left, top) in [(1, 1), (-2, -1), (-3, -1)] {
-                let dest = RECT { left, top, right: left + 8, bottom: top + rows };
+            for (left, top) in [(1, 1), (-1, 0), (-2, -1), (-3, -1)] {
+                if left + columns <= 0 || top + rows <= 0 {
+                    continue;
+                }
+                let dest = RECT { left, top, right: left + columns, bottom: top + rows };
                 let reference = scaler.apply(&tall, (width, height * 2), dest).unwrap();
                 let (bytes, pitch) = read(&gpu, &reference);
                 let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..row_bytes]).copied().collect();

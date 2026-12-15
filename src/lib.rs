@@ -302,9 +302,11 @@ float4 weightedPair(float4 a, float4 b, float first, float step) {
 
 float4 resample(float4 position : SV_Position) : SV_Target {
     if ((FILTER == 0 || FILTER == 1) && limit.y < 0) {
-        // The offset includes half a pixel here. Sample from the left/top
-        // edge and round to FP16 between the horizontal and vertical pairs.
+        // Area's offset includes half a pixel, so this gives the left/top
+        // edge. Bilinear instead needs the two texels straddling each
+        // exact integer center. Round to FP16 between axes in both cases.
         float2 edge = (position.xy - offset) * scale;
+        if (FILTER == 0) edge -= 1;
         int3 p = int3(edge, 0);
         float4 tl = frame.Load(p);
         float4 tr = frame.Load(p, int2(1, 0));
@@ -395,12 +397,18 @@ impl Filter {
             return None;
         }
         let fits = |n, d| dest.1.checked_mul(n) == Some(source.1 * d) && dest.0.checked_mul(n) == Some(source.0 * d);
-        // At exactly half size, bilinear lands midway between texels on
-        // both axes. On UNORM input, averaging and multiplying each tap
-        // by 0.5 before adding are equivalent (exact power-of-two scale).
+        // For any even integer step, bilinear lands midway between texels.
+        // On UNORM input, averaging and multiplying each tap by 0.5 before
+        // adding are equivalent. Keep the common halving case division-free.
         if fits(2, 1) {
             Some(2.0)
-        } else if self == Self::Area && fits(3, 2) {
+        } else if self == Self::Bilinear {
+            if dest.1 > source.1 / 4 {
+                return None;
+            }
+            let step = source.1.checked_div(dest.1)?;
+            (step.is_multiple_of(2) && fits(step, 1)).then_some(step as f32)
+        } else if fits(3, 2) {
             Some(1.5)
         } else {
             None
@@ -631,7 +639,7 @@ impl Scaler {
                 // A draw clips to the target, but sampling still starts at the
                 // original destination offset. Area needs just one tap at 1:1.
                 let mut values = [dest.left as f32, dest.top as f32, sx, sy, 1.0, 0.0, content.0 as f32, taps];
-                if box_scale.is_some() {
+                if self.filter == Filter::Area && box_scale.is_some() {
                     values[0] += 0.5;
                     values[1] += 0.5;
                 }
