@@ -117,6 +117,9 @@ fn startup_footprint_of_every_program() {
     let cold_peak = PEAK.load(Relaxed) - with_device.rust_live;
     let after_cold = sample();
     let loaded_after = compiler_loaded();
+    // WARP doesn't load it either, so building every program must not.
+    #[cfg(hdrkit_prebuilt)]
+    assert!(!loaded_after, "d3dcompiler_47.dll was loaded while creating programs");
 
     let before = ALLOCATIONS.load(Relaxed);
     let clock = Instant::now();
