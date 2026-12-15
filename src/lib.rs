@@ -10,7 +10,9 @@ pub use windows;
 use windows::core::{s, Error, Interface, Result, PCSTR};
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, LUID, RECT};
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
+use windows::Win32::Graphics::Direct3D::Fxc::{
+    D3DCompile, D3DStripShader, D3DCOMPILER_STRIP_REFLECTION_DATA, D3DCOMPILE_OPTIMIZATION_LEVEL3,
+};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -896,13 +898,24 @@ impl<T> Compilation<T> {
     }
 }
 
+// The device needs the signatures and instructions, not the reflection
+// tables. Strip them once on cold build, never on a capture restart.
+// This is strictly optional: a failed strip must not lose a valid shader.
+fn shader_bytes(blob: &ID3DBlob) -> Box<[u8]> {
+    let full = bytes(blob);
+    let compact =
+        unsafe { D3DStripShader(full.as_ptr().cast(), full.len(), D3DCOMPILER_STRIP_REFLECTION_DATA.0 as u32) };
+    let smaller = compact.as_ref().ok().map(bytes).filter(|b| !b.is_empty() && b.len() < full.len());
+    Box::from(smaller.unwrap_or(full))
+}
+
 impl Bytecode {
     fn new(source: &str, entries: &[PCSTR], defines: &[(PCSTR, f32)]) -> Result<Self> {
         // The fullscreen triangle doesn't depend on a filter or a pixel shader.
         static TRIANGLE: Compilation<Box<[u8]>> = Compilation::new();
         let vertex = TRIANGLE.get(|| {
             let blob = unsafe { compile(VERTEX, s!("vs"), s!("vs_5_0"), &[D3D_SHADER_MACRO::default()])? };
-            Ok(Box::from(bytes(&blob)))
+            Ok(shader_bytes(&blob))
         })?;
         let values: Vec<String> = defines.iter().map(|(_, v)| format!("{v:e}\0")).collect();
         let mut macros: Vec<D3D_SHADER_MACRO> = defines
@@ -914,7 +927,7 @@ impl Bytecode {
         let mut pixels = Vec::with_capacity(entries.len());
         for &entry in entries {
             let blob = unsafe { compile(source, entry, s!("ps_5_0"), &macros)? };
-            pixels.push(Box::from(bytes(&blob)));
+            pixels.push(shader_bytes(&blob));
         }
         Ok(Self { vertex, pixels: pixels.into_boxed_slice() })
     }
@@ -1448,6 +1461,58 @@ mod tests {
         });
         assert_eq!(builds.into_inner(), 1);
         assert!(slot.get(|| panic!("warm lookup recompiled")).is_ok());
+    }
+
+    #[test]
+    fn cached_shaders_keep_the_same_instructions_in_less_space() {
+        use std::io::Write;
+        use std::time::Instant;
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DDisassemble;
+
+        fn instructions(code: &[u8]) -> Vec<String> {
+            let asm = unsafe { D3DDisassemble(code.as_ptr().cast(), code.len(), 0, None) }.unwrap();
+            String::from_utf8_lossy(bytes(&asm))
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with("//"))
+                .map(str::to_owned)
+                .collect()
+        }
+
+        // One shared vertex shader, three conversion shaders and all four filters.
+        let start = Instant::now();
+        let mut blobs = Vec::new();
+        for (src, entry, target) in [
+            (VERTEX, s!("vs"), s!("vs_5_0")),
+            (TONEMAP, s!("sdr"), s!("ps_5_0")),
+            (PQ, s!("luma"), s!("ps_5_0")),
+            (PQ, s!("chroma"), s!("ps_5_0")),
+        ] {
+            blobs.push(unsafe { compile(src, entry, target, &[D3D_SHADER_MACRO::default()]) }.unwrap());
+        }
+        for value in [s!("0e0"), s!("1e0"), s!("2e0"), s!("3e0")] {
+            let macros = [D3D_SHADER_MACRO { Name: s!("FILTER"), Definition: value }, D3D_SHADER_MACRO::default()];
+            blobs.push(unsafe { compile(RESAMPLE, s!("resample"), s!("ps_5_0"), &macros) }.unwrap());
+        }
+        let compile_us = start.elapsed().as_micros();
+        let start = Instant::now();
+        let cached: Vec<_> = blobs.iter().map(shader_bytes).collect();
+        let strip_us = start.elapsed().as_micros();
+        let mut full = 0;
+        let mut compact = 0;
+        for (blob, shader) in blobs.iter().zip(&cached) {
+            let original = bytes(blob);
+            let code = instructions(original);
+            assert!(code.iter().any(|line| line.starts_with("ret")));
+            assert_eq!(instructions(shader), code);
+            full += original.len();
+            compact += shader.len();
+        }
+        assert!(compact < full);
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "DXBC cache, eight shaders: {full} -> {compact} bytes; compile {compile_us} us, strip + copy {strip_us} us"
+        );
     }
 
     #[test]
