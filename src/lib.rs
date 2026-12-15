@@ -997,6 +997,9 @@ impl Program {
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.IASetInputLayout(None);
             c.VSSetShader(&self.vertex, None);
+            // A compositor's geometry shader can transform or discard the
+            // fullscreen triangle before it reaches either pixel shader.
+            c.GSSetShader(None, None);
             c.RSSetState(None);
             c.OMSetBlendState(None, None, u32::MAX);
             setup(c);

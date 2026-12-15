@@ -35,6 +35,8 @@ let sdr = tonemap.apply(&frame)?; // B8G8R8A8_UNORM, the size of frame, reused b
 
 When `display` returns something different, say after the SDR brightness slider moves, pass it to `tonemap.follow`. The curve lives in a constant buffer, so following a change compiles nothing and costs no frame.
 
+Shader draws set pipeline state on the device’s immediate context, including disabling any previous geometry shader. They do not save and restore the caller’s state. Rebind the state your own renderer needs before drawing again.
+
 The API uses `windows` 0.62 types, and the crate re-exports that version as `hdrkit::windows`. Code on another `windows` version can share one device by passing it across with `Interface::into_raw` and `from_raw`. Or it can do its capture entirely in `hdrkit::windows` types.
 
 ## test

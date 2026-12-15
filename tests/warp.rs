@@ -231,6 +231,82 @@ fn captures_left_bound_as_render_targets_match_unbound_input() {
     }
 }
 
+#[test]
+fn shared_geometry_shader_cannot_discard_the_fullscreen_triangle() {
+    use hdrkit::windows::core::s;
+    use hdrkit::windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+
+    let gpu = warp();
+    // Simulate an overlay stage that moves our triangle offscreen.
+    let overlay = br#"
+        struct Vertex { float4 pos : SV_Position; float2 uv : TEXCOORD; };
+        [maxvertexcount(3)]
+        void gs(triangle Vertex vertices[3], inout TriangleStream<Vertex> outputStream) {
+            for (int i = 0; i < 3; ++i) {
+                Vertex v = vertices[i];
+                v.pos.x += 8 * v.pos.w;
+                outputStream.Append(v);
+            }
+        }
+    "#;
+    let shader = unsafe {
+        let mut code = None;
+        D3DCompile(
+            overlay.as_ptr().cast(),
+            overlay.len(),
+            None,
+            None,
+            None,
+            s!("gs"),
+            s!("gs_5_0"),
+            0,
+            0,
+            &mut code,
+            None,
+        )
+        .unwrap();
+        let blob = code.unwrap();
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize());
+        let mut shader = None;
+        gpu.0.CreateGeometryShader(bytes, None, Some(&mut shader)).unwrap();
+        shader.unwrap()
+    };
+    let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let solid = |rgb: [f32; 3]| {
+        let pixel = [rgb[0], rgb[1], rgb[2], 1.0].map(half).map(u16::to_le_bytes).concat();
+        upload(&gpu.0, (8, 8), fp, &pixel.repeat(64))
+    };
+    let red = solid([5.0, 0.5, 0.25]);
+    let blue = solid([0.25, 0.5, 5.0]);
+    let check = |row: usize, draw: &mut dyn FnMut(&ID3D11Texture2D) -> ID3D11Texture2D| {
+        let pixels = |output| {
+            let (bytes, pitch) = read(&gpu, &output);
+            bytes.chunks_exact(pitch).flat_map(|r| &r[..row]).copied().collect::<Vec<_>>()
+        };
+        let expected = pixels(draw(&red));
+        for _ in 0..2 {
+            // Overwrite the reused output so a discarded draw cannot pass.
+            assert_ne!(pixels(draw(&blue)), expected);
+            let mut active = None;
+            unsafe {
+                gpu.1.GSSetShader(&shader, None);
+                gpu.1.GSGetShader(&mut active, None, None);
+            }
+            assert_eq!(active.as_ref(), Some(&shader));
+            assert_eq!(pixels(draw(&red)), expected);
+        }
+    };
+    let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();
+    check(32, &mut |input| tonemap.apply(input).unwrap());
+    let small = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+    let mut pq = Pq::new(&gpu.0, (4, 4), 1).unwrap();
+    check(8, &mut |input| pq.convert(input, (8, 8), small, None).unwrap());
+    for filter in [Filter::Bilinear, Filter::Lanczos] {
+        let mut scaler = Scaler::new(&gpu.0, filter, (4, 4), fp).unwrap();
+        check(32, &mut |input| scaler.apply(input, (8, 8), small).unwrap());
+    }
+}
+
 fn staging_input(device: &ID3D11Device) -> ID3D11Texture2D {
     // A real staging texture can be read back, but not sampled by a shader.
     let desc = D3D11_TEXTURE2D_DESC {
