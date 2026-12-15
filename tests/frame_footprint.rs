@@ -2,10 +2,10 @@
 //! steady state, paused with the releasable targets dropped, with the scaler output dropped too,
 //! and after drop. WARP keeps textures in system memory, so its private bytes include them. Set
 //! HDRKIT_FOOTPRINT_ADAPTER=hardware to run on the default GPU, where DXGI's video memory count
-//! (printed after a slash when the adapter reports one) holds most of them instead. Each case
-//! gets a fresh device, and every sample first unbinds state, waits for the device twice and
-//! trims it, so deferred destruction can't carry memory between phases. This is its own binary
-//! so no other test runs in the process.
+//! (printed after a slash; WARP reports 0) holds most of them instead. Each case gets a fresh
+//! device, and every sample unbinds state, waits for the device twice and trims it, repeating
+//! until two samples agree, so deferred destruction can't carry memory between phases. This is
+//! its own binary so no other test runs in the process.
 //! Run with `cargo test --release --test frame_footprint -- --nocapture`.
 
 use std::io::Write;
@@ -32,7 +32,7 @@ const FILTER: Filter = Filter::Area;
 const IN_FLIGHT: usize = 6;
 const FRAMES: usize = 10;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Sample {
     private_kib: isize,
     // DXGI's count for this process, where the adapter reports one.
@@ -132,6 +132,22 @@ fn settle(device: &ID3D11Device, context: &ID3D11DeviceContext) {
     unsafe { device.cast::<IDXGIDevice3>().unwrap().Trim() };
 }
 
+// WARP can give memory back a settle later than the release that freed it, so sample until two
+// settled samples agree.
+fn stable(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Sample {
+    settle(device, context);
+    let mut last = sample(device);
+    for _ in 0..8 {
+        settle(device, context);
+        let next = sample(device);
+        if next == last {
+            break;
+        }
+        last = next;
+    }
+    last
+}
+
 // A capture-pool-like scRGB frame, written once so its memory is committed before the base sample.
 fn capture(device: &ID3D11Device, context: &ID3D11DeviceContext, size: (u32, u32)) -> ID3D11Texture2D {
     let desc = D3D11_TEXTURE2D_DESC {
@@ -221,12 +237,8 @@ fn recording_footprint_at_1080p_and_4k() {
     for (source, output, hdr10) in cases {
         let (device, context) = device();
         let frame = capture(&device, &context, source);
-        settle(&device, &context);
-        let base = sample(&device);
-        let at = |device: &ID3D11Device, context: &ID3D11DeviceContext| {
-            settle(device, context);
-            sample(device) - base
-        };
+        let base = stable(&device, &context);
+        let at = |device: &ID3D11Device, context: &ID3D11DeviceContext| stable(device, context) - base;
 
         let mut pipeline = Pipeline::new(&device, output, hdr10);
         let constructed = at(&device, &context);
