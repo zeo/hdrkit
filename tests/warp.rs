@@ -190,6 +190,53 @@ fn unchanged_color_constants_are_rebound_after_another_draw() {
 }
 
 #[test]
+fn rejected_inputs_do_not_rotate_encoder_targets_or_replace_the_sdr_cache() {
+    let gpu = warp();
+    // A real staging texture can be read back, but not sampled by a shader.
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: 4,
+        Height: 4,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..Default::default()
+    };
+    let mut invalid = None;
+    unsafe { gpu.0.CreateTexture2D(&desc, None, Some(&mut invalid)).unwrap() };
+    let invalid = invalid.unwrap();
+    let grey = scrgb(&gpu.0, 100.0);
+    let bright = scrgb(&gpu.0, 800.0);
+    let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();
+    let cached = tonemap.apply(&grey).unwrap();
+    assert!(tonemap.apply(&invalid).is_err());
+    assert_eq!(tonemap.apply(&bright).unwrap(), cached);
+    assert!(tonemap.release_target());
+    assert!(tonemap.apply_content(&invalid, (3, 3)).is_err());
+    assert!(!tonemap.release_target());
+
+    let mut pq = Pq::new(&gpu.0, (2, 2), 3).unwrap();
+    let full = RECT { left: 0, top: 0, right: 2, bottom: 2 };
+    let held = pq.convert(&grey, (2, 2), full, None).unwrap();
+    let (bytes, pitch) = read(&gpu, &held);
+    let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..4]).copied().collect();
+    for _ in 0..2 {
+        assert!(pq.convert(&invalid, (4, 4), full, None).is_err());
+    }
+    let second = pq.convert(&bright, (2, 2), full, None).unwrap();
+    let third = pq.convert(&bright, (2, 2), full, None).unwrap();
+    assert!(held != second && held != third && second != third);
+    check_pixels(&gpu, &held, 4, &expected);
+    assert_eq!(pq.convert(&bright, (2, 2), full, None).unwrap(), held);
+    assert_eq!(pq.release_targets(), 3);
+    assert!(pq.convert(&invalid, (4, 4), full, None).is_err());
+    assert_eq!(pq.release_targets(), 0);
+    check_pixels(&gpu, &pq.convert(&grey, (2, 2), full, None).unwrap(), 4, &expected);
+}
+
+#[test]
 fn switching_outputs_can_release_inactive_targets_without_recycling_held_frames() {
     let gpu = warp();
     let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();

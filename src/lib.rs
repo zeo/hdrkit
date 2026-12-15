@@ -1004,7 +1004,8 @@ impl Tonemap {
         self.target.take().is_some()
     }
 
-    /// Returns a BGRA texture the size of `source`, which the next call draws over.
+    /// Returns a BGRA texture the size of `source`. A successful call at
+    /// the same size draws over it. A failed resize keeps the prior target.
     pub fn apply(&mut self, source: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         self.draw(source, size(source))
     }
@@ -1019,14 +1020,21 @@ impl Tonemap {
     }
 
     fn draw(&mut self, source: &ID3D11Texture2D, size: (u32, u32)) -> Result<ID3D11Texture2D> {
-        if self.target.as_ref().is_none_or(|t| t.2 != size) {
-            let texture = texture(&self.program.device, size, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-            let view = view(&self.program.device, &texture, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-            self.target = Some((texture, view, size));
+        // Reject unreadable captures before allocating a replacement. Only
+        // publish a resized target once its first draw has been submitted.
+        let input = self.program.input_view(source)?;
+        let draw = |target: &ID3D11RenderTargetView| {
+            self.program.draw_view(input, |c| self.curve.bind(c, self.values), &[(0, target, viewport(0, 0, size))])
+        };
+        if let Some((texture, view, _)) = self.target.as_ref().filter(|t| t.2 == size) {
+            draw(view)?;
+            return Ok(texture.clone());
         }
-        let (texture, view, _) = self.target.as_ref().expect("created");
-        self.program.draw(source, |c| self.curve.bind(c, self.values), &[(0, view, viewport(0, 0, size))])?;
-        Ok(texture.clone())
+        let texture = texture(&self.program.device, size, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        let view = view(&self.program.device, &texture, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        draw(&view)?;
+        self.target = Some((texture.clone(), view, size));
+        Ok(texture)
     }
 }
 
@@ -1111,6 +1119,7 @@ impl Pq {
 
     /// Scales the `content` region of `source` into `dest` (even pixels) of the next target, black around it.
     /// `sdr_white` marks the source as sRGB and places its white at that many nits.
+    /// Only successful conversions advance the ring.
     pub fn convert(
         &mut self,
         source: &ID3D11Texture2D,
@@ -1134,11 +1143,13 @@ impl Pq {
             0.0,
             0.0,
         ];
+        // An unreadable source must neither refill a released ring nor
+        // consume an in-flight slot that protects an encoder-held frame.
+        let input = self.program.input_view(source)?;
         if self.next == self.targets.len() {
             self.targets.push(pq_target(&self.program.device, self.output)?);
         }
         let (texture, luma, chroma) = &self.targets[self.next];
-        self.next = (self.next + 1) % self.count;
         let at = |divisor: i32| {
             let corner = (dest.left / divisor, dest.top / divisor);
             let extent = ((dest.right - dest.left) / divisor, (dest.bottom - dest.top) / divisor);
@@ -1156,7 +1167,8 @@ impl Pq {
             self.crop.bind(c, crop);
             c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
         };
-        self.program.draw(source, setup, &[(0, luma, at(1)), (1, chroma, at(2))])?;
+        self.program.draw_view(input, setup, &[(0, luma, at(1)), (1, chroma, at(2))])?;
+        self.next = (self.next + 1) % self.count;
         Ok(texture.clone())
     }
 }
