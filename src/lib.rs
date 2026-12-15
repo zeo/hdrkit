@@ -449,6 +449,13 @@ impl Filter {
     }
 }
 
+struct Scratch {
+    input: ID3D11ShaderResourceView,
+    target: ID3D11RenderTargetView,
+    // Optional so a failed buffer allocation can use the original upload path.
+    vertical: Option<DrawConstants<8>>,
+}
+
 /// Resamples the content of a frame into a rect of a fixed size target, black around it.
 /// Resizing normally uses two separable passes through an intermediate texture.
 pub struct Scaler {
@@ -459,7 +466,7 @@ pub struct Scaler {
     output: (ID3D11Texture2D, ID3D11RenderTargetView, (u32, u32)),
     // Both views keep the private scratch texture alive. Never cache an
     // external source view: capture pools must be free to recycle frames.
-    middle: Option<(ID3D11ShaderResourceView, ID3D11RenderTargetView)>,
+    middle: Option<Scratch>,
     // A direct blit may retire the texture but keep its intended replacement
     // size. A later resize can still use the same few rows of slack.
     capacity: (u32, u32),
@@ -555,11 +562,18 @@ impl Scaler {
             };
             let texture = texture(&self.program.device, (capacity.0, height), DXGI_FORMAT_R16G16B16A16_FLOAT)?;
             let view = view(&self.program.device, &texture, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-            self.middle = Some((self.program.input_view(&texture)?, view));
+            let input = self.program.input_view(&texture)?;
+            // Each axis can keep its own constants across frames. Move the
+            // vertical buffer on resize, but retire it along with scratch.
+            let vertical = match self.middle.take() {
+                Some(previous) => previous.vertical,
+                None => DrawConstants::new(&self.program.device).ok(),
+            };
+            self.middle = Some(Scratch { input, target: view, vertical });
             self.capacity = capacity;
             self.middle_rows = height as u16;
         }
-        let (middle, middle_view) = self.middle.as_ref().expect("created");
+        let middle = self.middle.as_mut().expect("created");
         let taps = |scale| self.filter.area_taps(scale, desc.Format);
         let sx = content.0 as f32 / extent.0 as f32;
         let sy = content.1 as f32 / extent.1 as f32;
@@ -570,14 +584,18 @@ impl Scaler {
         let offset = -(origin as f32);
         let across = [shift as f32, offset, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
         let down = [left as f32, dest.top as f32, sy, offset, 0.0, 1.0, content.1 as f32, taps(sy)];
-        self.program.draw(source, |c| self.pass.overwrite(c, &across), &[(0, middle_view, visible)])?;
+        self.program.draw(source, |c| self.pass.bind(c, across), &[(0, &middle.target, visible)])?;
         let setup = |c: &ID3D11DeviceContext| unsafe {
             if !covers_target(dest, *target) {
                 c.ClearRenderTargetView(target_view, &[0.0, 0.0, 0.0, 1.0]);
             }
-            self.pass.overwrite(c, &down);
+            middle.vertical.as_mut().unwrap_or(&mut self.pass).bind(c, down);
         };
-        self.program.draw_view(middle.clone(), setup, &[(0, target_view, viewport(dest.left, dest.top, extent))])?;
+        self.program.draw_view(
+            middle.input.clone(),
+            setup,
+            &[(0, target_view, viewport(dest.left, dest.top, extent))],
+        )?;
         Ok(output.clone())
     }
 
@@ -1210,13 +1228,6 @@ struct DrawConstants<const N: usize> {
 impl<const N: usize> DrawConstants<N> {
     fn new(device: &ID3D11Device) -> Result<Self> {
         Ok(Self { buffer: constants(device, size_of::<[f32; N]>() as u32)?, uploaded: None })
-    }
-
-    // Two-pass resizes alternate axes in the same buffer, so bypass the
-    // comparison and invalidate any cached single-pass parameters.
-    fn overwrite(&mut self, c: &ID3D11DeviceContext, values: &[f32; N]) {
-        self.uploaded = None;
-        upload(c, &self.buffer, values);
     }
 
     fn bind(&mut self, c: &ID3D11DeviceContext, values: [f32; N]) {

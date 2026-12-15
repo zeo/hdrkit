@@ -580,6 +580,29 @@ fn single_pass_constants_survive_rebinding_and_reload_after_two_pass_draws() {
 }
 
 #[test]
+fn two_pass_constants_rebind_after_context_changes_and_follow_each_axis() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let pixels: Vec<_> = (0..221u8).flat_map(|i| [i, 255 - i, i.wrapping_mul(7), i.wrapping_mul(31)]).collect();
+    let source = upload(&gpu.0, (17, 13), format, &pixels);
+    let dest = RECT { left: 0, top: 0, right: 8, bottom: 6 };
+    for filter in [Filter::Bicubic, Filter::Lanczos] {
+        let new = || Scaler::new(&gpu.0, filter, (8, 6), format).unwrap();
+        let mut reused = new();
+        for (i, content) in [(17, 13), (17, 13), (15, 13), (15, 11), (17, 13), (17, 13)].into_iter().enumerate() {
+            if i == 5 {
+                assert!(reused.release_scratch());
+            }
+            let reference = new().apply(&source, content, dest).unwrap();
+            let (bytes, pitch) = read(&gpu, &reference);
+            let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..32]).copied().collect();
+            unsafe { gpu.1.ClearState() };
+            check_pixels(&gpu, &reused.apply(&source, content, dest).unwrap(), 32, &expected);
+        }
+    }
+}
+
+#[test]
 fn reused_scratch_views_follow_new_sources_and_resize_after_release() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;
