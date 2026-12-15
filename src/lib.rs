@@ -567,6 +567,26 @@ pub struct Scaler {
     direct_frames: u8,
 }
 
+// Keep negative origins and partial clipping. The scaler can draw one
+// pixel; P010 needs a complete chroma sample on each axis.
+fn viewport_extent(dest: RECT, minimum: i32) -> Option<(i32, i32)> {
+    let span = |start: i32, end: i32| {
+        let length = end.checked_sub(start)?;
+        (start >= D3D11_VIEWPORT_BOUNDS_MIN && end <= D3D11_VIEWPORT_BOUNDS_MAX as i32 && length >= minimum)
+            .then_some(length)
+    };
+    span(dest.left, dest.right).zip(span(dest.top, dest.bottom))
+}
+
+fn scaler_extent(dest: RECT) -> Result<(u32, u32)> {
+    // A wide scratch texture would fail creation. The vertical pass
+    // needs no destination-height texture, so don't cap valid tall pans.
+    viewport_extent(dest, 0)
+        .map(|(width, height)| (width as u32, height as u32))
+        .filter(|&(width, _)| width <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        .ok_or_else(|| Error::new(E_INVALIDARG, "Invalid scaler destination: check viewport bounds and dimensions"))
+}
+
 impl Scaler {
     pub fn new(device: &ID3D11Device, filter: Filter, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
         static CODE: [Compilation<Bytecode>; 4] = [const { Compilation::new() }; 4];
@@ -618,35 +638,19 @@ impl Scaler {
     }
 
     /// Scales the `content` region of `source` into `dest` of the output and returns the output,
-    /// which the next call draws over.
+    /// which the next call draws over. Negative origins and partial clipping
+    /// are allowed. A zero width or height clears the output to opaque black.
+    /// Reversed rectangles, edges outside D3D11 viewport bounds and widths
+    /// above 16384 return `E_INVALIDARG` without drawing.
     pub fn apply(&mut self, source: &ID3D11Texture2D, content: (u32, u32), dest: RECT) -> Result<ID3D11Texture2D> {
-        let desc = description(source);
-        let size = (desc.Width, desc.Height);
-        let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
-        if source != &self.output.0 && dest.bottom > dest.top {
-            let height = dest.bottom.abs_diff(dest.top);
-            let scale = self.filter.box_scale(content, (dest.right.abs_diff(dest.left), height), desc.Format);
-            if (scale.is_some() || self.filter.selects_center(content.1, height))
-                && self.blit_single(source, &desc, content, dest, scale)?
-            {
-                return Ok(self.finish_direct());
-            }
-        }
-        // An unreadable resize must not replace a usable intermediate,
-        // expand a compact crop or interrupt retirement after direct draws.
-        let input = self.program.input_view(source)?;
-        // A valid viewport outside the target cannot contribute any
-        // samples. Still validate the source above and clear on every call:
-        // the caller may have modified the previously returned texture.
+        let extent = scaler_extent(dest)?;
         let (w, h) = self.output.2;
         let outside = dest.right <= 0 || dest.bottom <= 0 || dest.left >= w as i32 || dest.top >= h as i32;
-        let bounded = |start: i32, end: i32| {
-            start >= D3D11_VIEWPORT_BOUNDS_MIN
-                && end <= D3D11_VIEWPORT_BOUNDS_MAX as i32
-                && start < end
-                && end.abs_diff(start) <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
-        };
-        if outside && bounded(dest.left, dest.right) && bounded(dest.top, dest.bottom) {
+        // A minimized or thin letterbox can round down to zero. Like an
+        // offscreen pan, validate the input and clear every time: the caller
+        // may have modified the previous output. Never synthesize a strip.
+        if outside || extent.0 == 0 || extent.1 == 0 {
+            self.program.input_view(source)?;
             let lock = self.program.context_lock()?;
             unsafe {
                 lock.Enter();
@@ -655,17 +659,25 @@ impl Scaler {
             }
             return Ok(self.finish_direct());
         }
+        let desc = description(source);
+        let size = (desc.Width, desc.Height);
+        let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
+        if source != &self.output.0 {
+            let scale = self.filter.box_scale(content, extent, desc.Format);
+            if (scale.is_some() || self.filter.selects_center(content.1, extent.1))
+                && self.blit_single(source, &desc, content, dest, extent, scale)?
+            {
+                return Ok(self.finish_direct());
+            }
+        }
+        // An unreadable resize must not replace a usable intermediate,
+        // expand a compact crop or interrupt retirement after direct draws.
+        let input = self.program.input_view(source)?;
         self.direct_frames = 0;
         let (output, target_view, target) = &self.output;
-        let extent = ((dest.right - dest.left).max(1) as u32, (dest.bottom - dest.top).max(1) as u32);
         // Render only a target-width window (rounded to a pixel pair). Pan by shifting
         // the sample origin, not by reallocating, and keep the original sampling scale.
-        // Let unsupported widths fail texture creation as before.
-        let width = if extent.0 <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION {
-            extent.0.min(target.0.next_multiple_of(2))
-        } else {
-            extent.0
-        };
+        let width = extent.0.min(target.0.next_multiple_of(2));
         // The two offsets sum to dest.left and keep visible columns inside the window.
         let shift = dest.left.clamp(-((extent.0 - width) as i32), 0);
         let between = (width, content.1);
@@ -729,17 +741,13 @@ impl Scaler {
         src: &D3D11_TEXTURE2D_DESC,
         content: (u32, u32),
         dest: RECT,
+        (width, height): (u32, u32),
         box_scale: Option<f32>,
     ) -> Result<bool> {
-        let width = dest.right.abs_diff(dest.left);
-        if dest.left >= dest.right || width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION {
-            return Ok(false);
-        }
         let (output, view, size) = &self.output;
         // The output's creation parameters never change. Only the caller's
         // frame needs a per-call descriptor query.
         let dst = texture_desc(*size, self.format);
-        let height = dest.bottom.abs_diff(dest.top);
         let resize = (width, height) != content;
         if resize && box_scale.is_none() {
             // Direct FP16 output preserves horizontal rounding. For UNORM8
@@ -1179,11 +1187,7 @@ fn pq_target(device: &ID3D11Device, output: (u32, u32)) -> Result<PqTarget> {
 // chroma plane also needs at least one sample on each axis. A viewport
 // need not fit the output: clipping and negative origins are intentional.
 fn pq_extent(dest: RECT) -> Result<(i32, i32)> {
-    let span = |start: i32, end: i32| {
-        let length = end.checked_sub(start)?;
-        (start >= D3D11_VIEWPORT_BOUNDS_MIN && end <= D3D11_VIEWPORT_BOUNDS_MAX as i32 && length >= 2).then_some(length)
-    };
-    span(dest.left, dest.right).zip(span(dest.top, dest.bottom)).ok_or_else(|| {
+    viewport_extent(dest, 2).ok_or_else(|| {
         Error::new(E_INVALIDARG, "P010 destination must be at least 2x2 and within D3D11 viewport bounds")
     })
 }
@@ -1599,6 +1603,33 @@ mod tests {
         let area = Bytecode::new(RESAMPLE, &[s!("resample")], &[(s!("FILTER"), Filter::Area as u8 as f32)]).unwrap();
         assert_eq!(tone.vertex.as_ptr(), area.vertex.as_ptr());
         assert_ne!(tone.pixels[0], area.pixels[0]);
+    }
+
+    #[test]
+    fn scaler_allows_single_pixels_clipping_and_tall_pans_within_viewport_bounds() {
+        let min = D3D11_VIEWPORT_BOUNDS_MIN;
+        let max = D3D11_VIEWPORT_BOUNDS_MAX as i32;
+        let limit = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32;
+        let full = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(scaler_extent(full).unwrap(), (1920, 1080));
+        assert_eq!(scaler_extent(RECT { left: min, top: max - 1, right: min + 1, bottom: max }).unwrap(), (1, 1));
+        assert_eq!(
+            scaler_extent(RECT { left: -1, top: min, right: limit - 1, bottom: max }).unwrap(),
+            (limit as u32, max.abs_diff(min))
+        );
+        assert_eq!(scaler_extent(RECT { right: 0, ..full }).unwrap(), (0, 1080));
+        assert_eq!(scaler_extent(RECT { bottom: 0, ..full }).unwrap(), (1920, 0));
+        for invalid in [
+            RECT { left: 1921, ..full },
+            RECT { top: 1081, ..full },
+            RECT { right: limit + 1, ..full },
+            RECT { left: min - 1, right: min + 1, ..full },
+            RECT { top: min - 1, ..full },
+            RECT { left: max - 1, right: max + 1, ..full },
+            RECT { bottom: max + 1, ..full },
+        ] {
+            assert_eq!(scaler_extent(invalid).unwrap_err().code(), E_INVALIDARG);
+        }
     }
 
     #[test]

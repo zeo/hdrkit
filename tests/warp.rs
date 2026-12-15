@@ -938,6 +938,45 @@ fn scratch_retires_on_pause_or_a_long_copy_run_and_resizing_resumes() {
 }
 
 #[test]
+fn invalid_scaler_destinations_preserve_output_and_scratch_retirement() {
+    let gpu = warp();
+    let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let mut scaler = Scaler::new(&gpu.0, Filter::Area, (4, 4), format).unwrap();
+    let source = upload(&gpu.0, (12, 12), format, &[180; 12 * 12 * 4]);
+    let fill = upload(&gpu.0, (4, 4), format, &[233; 64]);
+    let full = RECT { left: 0, top: 0, right: 4, bottom: 4 };
+    let invalid = [
+        RECT { left: 5, ..full },
+        RECT { bottom: D3D11_VIEWPORT_BOUNDS_MAX as i32 + 1, ..full },
+        RECT { right: D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as i32 + 1, ..full },
+    ];
+    let reject = |scaler: &mut Scaler| {
+        for dest in invalid {
+            assert_eq!(scaler.apply(&source, (12, 12), dest).unwrap_err().code(), E_INVALIDARG);
+        }
+    };
+    reject(&mut scaler);
+    assert!(!scaler.release_scratch());
+    let output = scaler.apply(&source, (12, 12), full).unwrap();
+    for _ in 0..59 {
+        scaler.apply(&fill, (4, 4), full).unwrap();
+    }
+    reject(&mut scaler);
+    check_pixels(&gpu, &output, 16, &[233; 64]);
+    let clipped = RECT { left: -3, top: -3, right: 1, bottom: 1 };
+    let frame = scaler.apply(&fill, (4, 4), clipped).unwrap();
+    assert!(!scaler.release_scratch());
+    let mut expected = [0, 0, 0, 255].repeat(16);
+    expected[..4].fill(233);
+    check_pixels(&gpu, &frame, 16, &expected);
+    let pixel = RECT { left: 3, top: 3, ..full };
+    let frame = scaler.apply(&source, (12, 12), pixel).unwrap();
+    expected[..4].copy_from_slice(&[0, 0, 0, 255]);
+    expected[60..].fill(180);
+    check_pixels(&gpu, &frame, 16, &expected);
+}
+
+#[test]
 fn offscreen_pans_clear_mutated_output_retire_scratch_and_resume() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -947,18 +986,26 @@ fn offscreen_pans_clear_mutated_output_retire_scratch_and_resume() {
     let fill = upload(&gpu.0, (4, 4), format, &[233; 64]);
     let full = RECT { left: 0, top: 0, right: 4, bottom: 4 };
     let hidden = RECT { left: 0, top: -4, right: 4, bottom: 0 };
+    let empty = [RECT { top: 2, bottom: 2, ..full }, RECT { left: 2, right: 2, ..full }, RECT::default()];
     assert!(scaler.apply(&invalid, (4, 4), hidden).is_err());
+    assert!(scaler.apply(&invalid, (4, 4), empty[0]).is_err());
     let output = scaler.apply(&source, (8, 8), hidden).unwrap();
-    assert!(!scaler.release_scratch());
     let black = [0, 0, 0, 255].repeat(16);
     check_pixels(&gpu, &output, 16, &black);
-    for count in [59, 60] {
+    for dest in empty {
+        unsafe { gpu.1.CopyResource(&output, &fill) };
+        let frame = scaler.apply(&source, (8, 8), dest).unwrap();
+        assert_eq!(frame, output);
+        check_pixels(&gpu, &frame, 16, &black);
+    }
+    assert!(!scaler.release_scratch());
+    for (count, minimized) in [(59, false), (60, false), (59, true), (60, true)] {
         assert_eq!(scaler.apply(&source, (8, 8), full).unwrap(), output);
         check_pixels(&gpu, &output, 16, &[180; 64]);
         for i in 0..count {
             unsafe { gpu.1.CopyResource(&output, &fill) };
             let (left, top) = [(4, 0), (-4, 0), (0, 4), (0, -4)][i % 4];
-            let dest = RECT { left, top, right: left + 4, bottom: top + 4 };
+            let dest = if minimized { empty[i % 3] } else { RECT { left, top, right: left + 4, bottom: top + 4 } };
             assert_eq!(scaler.apply(&source, (8, 8), dest).unwrap(), output);
             if i < 4 {
                 check_pixels(&gpu, &output, 16, &black);
