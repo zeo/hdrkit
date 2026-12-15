@@ -1,5 +1,6 @@
 //! Process footprint of loading hdrkit and building every program once, on WARP.
 //! This binary uses only the public API, so its imports are the library's own.
+//! Run with `cargo test --release --test footprint -- --nocapture`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write;
@@ -100,6 +101,9 @@ fn every_program(device: &ID3D11Device) -> (Tonemap, Pq, Vec<Scaler>) {
 #[test]
 fn startup_footprint_of_every_program() {
     let loaded_at_start = compiler_loaded();
+    // With shaders from build.rs, the library must not import the compiler.
+    #[cfg(hdrkit_prebuilt)]
+    assert!(!loaded_at_start, "d3dcompiler_47.dll is mapped at startup");
     let start = sample();
     let device = warp();
     let with_device = sample();

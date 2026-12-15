@@ -20,7 +20,7 @@ When capture pauses, `scaler.release_scratch()` drops the intermediate texture a
 
 If you keep both converters across long output-mode switches, call `pq.release_targets()` when leaving HDR or `tonemap.release_target()` when leaving SDR. Both retain their shaders. At 3840×2160 the tightly packed payload is 24,883,200 bytes per P010 target and 33,177,600 bytes for BGRA. Encoder-held textures remain valid and still take space. Resuming allocates one target per call until the original ring is full, so skip this tradeoff for rapid switches or when you need allocation-free resume.
 
-Shaders compile on first use with the `d3dcompiler_47.dll` that ships with Windows. The process reuses only the compiled bytes: one fullscreen vertex shader, plus separate pixel shaders for tonemapping, PQ and each filter. Each cold build strips unused reflection tables before caching the bytes, falling back to the full shader if stripping fails. Concurrent first users share one successful compilation per program. Failed builds can retry; each object still creates its own shaders and textures on the supplied device.
+Shaders are compiled while the crate builds: `build.rs` calls the `d3dcompiler_47.dll` that ships with Windows and embeds the stripped DXBC, one fullscreen vertex shader plus separate pixel shaders for tonemapping, PQ and each filter. The library therefore neither imports nor loads the compiler, and creating a converter compiles nothing. Building on a non-Windows host falls back to compiling the same bytes on first use: unused reflection tables are stripped, concurrent first users share one successful compilation per program, and failed builds can retry. Either way, each object creates its own shaders and textures on the supplied device.
 
 ## use
 
@@ -48,6 +48,12 @@ cargo test
 ```
 
 The shader tests run on WARP, so they need no GPU and pass on a headless CI runner. They check that SDR grey 128 survives the tonemap, the panel peak reaches 255, and a followed display draws the same as a tonemap built for it. They compare the PQ codes at 203 and 1000 nits against a separate ST 2084 implementation, require every filter to leave a frame untouched at 1:1, and require area to average one white column in four to a flat 64.
+
+To report process memory, Rust heap use and program creation time from a fresh process on Windows:
+
+```
+cargo test --release --test footprint -- --nocapture
+```
 
 To compare warm FP16 bilinear sessions on Windows:
 

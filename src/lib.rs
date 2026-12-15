@@ -4,20 +4,27 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+#[cfg(any(test, not(hdrkit_prebuilt)))]
+use std::sync::Mutex;
+use std::sync::OnceLock;
 
 /// Every D3D11 type in this crate's API comes from this version of `windows`. Callers on another
 /// version can pass interfaces across with `Interface::into_raw` and `from_raw`.
 pub use windows;
-use windows::core::{s, Error, Interface, Result, PCSTR};
+#[cfg(any(test, not(hdrkit_prebuilt)))]
+use windows::core::{s, PCSTR};
+use windows::core::{Error, Interface, Result};
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, LUID, RECT, WIN32_ERROR,
 };
+#[cfg(any(test, not(hdrkit_prebuilt)))]
 use windows::Win32::Graphics::Direct3D::Fxc::{
     D3DCompile, D3DStripShader, D3DCOMPILER_STRIP_REFLECTION_DATA, D3DCOMPILE_OPTIMIZATION_LEVEL3,
 };
-use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+#[cfg(any(test, not(hdrkit_prebuilt)))]
+use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_SHADER_MACRO};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -237,227 +244,39 @@ fn white_level(status: i32, level: u32) -> Option<f32> {
     (status == 0 && level > 0).then(|| level as f32 * SCRGB_WHITE / 1000.0)
 }
 
-const VERTEX: &str = r#"
-struct Vertex {
-    float4 position : SV_Position;
-    float2 uv : TEXCOORD;
-};
+#[cfg(any(test, not(hdrkit_prebuilt)))]
+mod hlsl;
+#[cfg(any(test, not(hdrkit_prebuilt)))]
+use hlsl::*;
 
-// one triangle covering the viewport, uv runs 0 to 1 across it
-Vertex vs(uint id : SV_VertexID) {
-    Vertex v;
-    v.uv = float2((id << 1) & 2, id & 2);
-    v.position = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
-    return v;
-}
-"#;
+// Indices into the compiled programs, in hlsl::PROGRAMS order.
+const TONEMAP_PROGRAM: usize = 0;
+const PQ_PROGRAM: usize = 1;
+const RESAMPLE_PROGRAM: usize = 2;
 
-const TONEMAP: &str = r#"
-Texture2D<float4> frame : register(t0);
-cbuffer Curve : register(b0) {
-    // scRGB to sdr-relative linear light
-    float scale;
-    float knee;
-    float soft;
-};
-
-float4 sdr(float4 position : SV_Position) : SV_Target {
-    float3 c = max(frame.Load(int3(position.xy, 0)).rgb * scale, 0);
-    float m = max(c.r, max(c.g, c.b));
-    // one factor for all channels keeps the hue of bright colors
-    if (m > knee) {
-        float e = m - knee;
-        c *= (knee + e / (1 + e / soft)) / m;
-    }
-    c = saturate(c);
-    return float4(c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1 / 2.4) - 0.055, 1);
-}
-"#;
-
-const PQ: &str = r#"
-Texture2D<float4> frame : register(t0);
-SamplerState bilinear : register(s0);
-cbuffer Crop : register(b0) {
-    float2 scale;
-    float shift;
-    // nits for sdr white when the frame holds sRGB values, 0 when it holds scRGB
-    float white;
-    // The sampler only knows the whole texture, not the active region.
-    float2 lastCenter;
-};
-
-static const float3x3 BT709_TO_BT2020 = {
-    0.627404, 0.329283, 0.043313,
-    0.069097, 0.919540, 0.011362,
-    0.016391, 0.088013, 0.895595,
-};
-
-float3 pq(float2 uv) {
-    float3 c = frame.SampleLevel(bilinear, min(uv * scale, lastCenter), 0).rgb;
-    if (white > 0) {
-        c = saturate(c);
-        c = (c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)) * white / 80;
-    }
-    float3 nits = mul(BT709_TO_BT2020, c) * 80;
-    float3 y = pow(saturate(nits / 10000), 0.1593017578125);
-    return pow((0.8359375 + 18.8515625 * y) / (1 + 18.6875 * y), 78.84375);
+// The build script compiles every shader with the d3dcompiler_47.dll that
+// ships with Windows, so the library neither imports nor loads it. The
+// bytes are the same stripped DXBC that a run-time compilation caches.
+#[cfg(hdrkit_prebuilt)]
+mod prebuilt {
+    include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 }
 
-// p010 keeps limited range 10 bit codes in the top bits of each 16 bit sample
-float code(float v) {
-    return round(v) * 64 / 65535;
+/// The shared fullscreen vertex shader and one program's pixel shaders, in entry order.
+type Code<P> = (&'static [u8], &'static [P]);
+
+#[cfg(hdrkit_prebuilt)]
+fn program_code(program: usize) -> Result<Code<&'static [u8]>> {
+    Ok((prebuilt::VERTEX, prebuilt::PIXELS[program]))
 }
 
-float bt2020_luma(float3 c) {
-    return dot(c, float3(0.2627, 0.6780, 0.0593));
+// Without a Windows build host, compile on first use instead.
+#[cfg(not(hdrkit_prebuilt))]
+fn program_code(program: usize) -> Result<Code<Box<[u8]>>> {
+    static CODE: [Compilation<Bytecode>; PROGRAMS.len()] = [const { Compilation::new() }; PROGRAMS.len()];
+    let code = CODE[program].get(|| Bytecode::new(program))?;
+    Ok((code.vertex, &code.pixels))
 }
-
-float luma(float4 position : SV_Position, float2 uv : TEXCOORD) : SV_Target {
-    return code(64 + 876 * bt2020_luma(pq(uv)));
-}
-
-// left chroma siting: in line with the left luma column, halfway between the two rows
-float2 chroma(float4 position : SV_Position, float2 uv : TEXCOORD) : SV_Target {
-    float3 c = pq(uv - float2(shift, 0));
-    float y = bt2020_luma(c);
-    return float2(code(512 + 896 * (c.b - y) / 1.8814), code(512 + 896 * (c.r - y) / 1.4746));
-}
-"#;
-
-const RESAMPLE: &str = r#"
-Texture2D<float4> frame : register(t0);
-cbuffer Resample : register(b0) {
-    // Destination origin, or the first pixel center for a direct 2x2 box.
-    float2 offset;
-    // Source step on the filtered axis. The other value is the row step
-    // on a horizontal pass or the scratch row offset on a vertical pass.
-    float2 scale;
-    // the axis this pass filters, the other passes straight through
-    float2 axis;
-    // Content length on this axis, then the exact area tap count:
-    // 0 for a general filter, -1 for a direct average, -2 for
-    // a direct pair weighted by the sample position.
-    float2 limit;
-};
-
-static const float PI = 3.14159265;
-
-// window half width in source texels when each output pixel covers k of them
-float radius(float k) {
-    if (FILTER == 0) return 1;
-    if (FILTER == 1) return k / 2 + 0.5;
-    if (FILTER == 2) return 2 * k;
-    return 3 * k;
-}
-
-// Area measures coverage from the texel's left edge, not its center.
-float coverage(float edge, float k) {
-    return max(0, min(edge + 1, k / 2) - max(edge, -k / 2));
-}
-
-// weight of the texel whose center sits d source texels from the sample point
-float weight(float d, float k) {
-    if (FILTER == 0) return max(0, 1 - abs(d));
-    float x = abs(d) / k;
-    // catmull-rom
-    if (FILTER == 2) return x < 1 ? (1.5 * x - 2.5) * x * x + 1 : x < 2 ? ((-0.5 * x + 2.5) * x - 4) * x + 2 : 0;
-    if (x < 1e-4) return 1;
-    return x < 3 ? 3 * sin(PI * x) * sin(PI * x / 3) / (PI * PI * x * x) : 0;
-}
-
-float4 bilinearPair(float4 a, float4 b, float first) {
-    // Preserve the two-pass accumulation order, including its initial
-    // positive zero. Multiplying a by its weight alone can keep -0.
-    precise float4 taps = mad(first, a, 0);
-    taps = mad(1 - first, b, taps);
-    return taps;
-}
-
-float4 averagePair(float4 a, float4 b) {
-    if (FILTER == 0) return bilinearPair(a, b, 0.5);
-    // Keep the second tap first in the mad, and preserve the Area loop's
-    // initial positive zero when both samples are negative zero.
-    precise float4 sum = mad(1, b, a);
-    precise float4 mean = mad(0.5, sum, 0);
-    return mean;
-}
-
-float4 weightedPair(float4 a, float4 b, float first, float step) {
-    if (FILTER == 0) return bilinearPair(a, b, first);
-    precise float4 sum = mad(step - first, b, first * a);
-    return sum / step;
-}
-
-float4 resample(float4 position : SV_Position) : SV_Target {
-    if ((FILTER == 0 || FILTER == 1) && limit.y < 0) {
-        // Area's offset includes half a pixel, so this gives the left/top
-        // edge. For bilinear, floor(center - 0.5) gives the left/top
-        // sample and its fractional part gives the right/bottom weight.
-        // Preserve the two-pass center rounding before subtracting 0.5
-        // for ratios like 4:3 that have no exact binary representation.
-        precise float2 edge = (position.xy - offset) * scale;
-        if (FILTER == 0) edge -= 0.5;
-        int3 p = int3(edge, 0);
-        float4 tl = frame.Load(p);
-        float4 tr = frame.Load(p, int2(1, 0));
-        float4 bl = frame.Load(p, int2(0, 1));
-        float4 br = frame.Load(p, int2(1, 1));
-        [branch] if (limit.y == -1) {
-            float4 a = averagePair(tl, tr);
-            float4 b = averagePair(bl, br);
-            return averagePair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)));
-        }
-        // Area covers 1.5 texels. Bilinear uses the fractional position
-        // on each axis. Keep the zero-weight neighbor at exact centers:
-        // 0 * infinity must still propagate a NaN on scRGB.
-        float2 first = 1 - frac(edge);
-        float4 a = weightedPair(tl, tr, first.x, scale.x);
-        float4 b = weightedPair(bl, br, first.x, scale.x);
-        return weightedPair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)), first.y, scale.y);
-    }
-    float2 pixel = position.xy - offset;
-    precise float c = dot(pixel * scale.xx, axis);
-    // a kernel never gets narrower than a source texel, so upscaling stays smooth
-    float k = max(scale.x, 1);
-    float r = radius(k);
-    // Horizontal: (0, pixel.y * row step). Vertical: (pixel.x, row offset).
-    // Only the final load address changes, never the filter phase or clamp.
-    // axis.x is +0 or 1. Pass-through positions are nonnegative, and the
-    // negative row offset is already integral, so truncation matches floor.
-    int2 across = int2(pixel.x * axis.y, asuint(axis.x) ? pixel.y * scale.y : scale.y);
-    int last = int(limit.x) - 1;
-    float areaTaps = limit.y;
-    // The sample centered at ceil(c+r)+0.5 is always outside the filter window.
-    int first = int(floor(c - r));
-    int stop = int(ceil(c + r));
-    // Linear interpolation needs only the two texel centers bracketing c.
-    if (FILTER == 0) {
-        first = int(floor(c - 0.5));
-        // Keep the loop's operation order: reassociation can change FP16 rounding and signed zero.
-        precise float4 taps = 0;
-        precise float weights = 0;
-        [unroll] for (int j = 0; j < 2; j++) {
-            int i = first + j;
-            float w = weight((i - c) + 0.5, k);
-            float4 texel = frame.Load(int3(across + int2(axis) * clamp(i, 0, last), 0));
-            taps = mad(w, texel, taps);
-            weights += w;
-        }
-        return taps / weights;
-    } else if (FILTER == 1 && areaTaps > 0) {
-        first = int(c - 0.5 * k);
-        stop = first + int(areaTaps);
-    }
-    float4 sum = 0;
-    float total = 0;
-    [loop] for (int i = first; i < stop; i++) {
-        float w = FILTER == 1 ? coverage(i - c, k) : weight(i + 0.5 - c, k);
-        sum += w * frame.Load(int3(across + int2(axis) * clamp(i, 0, last), 0));
-        total += w;
-    }
-    return sum / total;
-}
-"#;
 
 /// How frames are resampled to the encode size. Every kernel but bilinear widens with the
 /// downscale ratio, so detail averages out instead of aliasing.
@@ -595,14 +414,7 @@ fn scaler_extent(dest: RECT) -> Result<(u32, u32)> {
 
 impl Scaler {
     pub fn new(device: &ID3D11Device, filter: Filter, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
-        static CODE: [Compilation<Bytecode>; 4] = [const { Compilation::new() }; 4];
-        let program = Program::new(
-            device,
-            &CODE[filter as usize],
-            RESAMPLE,
-            &[s!("resample")],
-            &[(s!("FILTER"), filter as u8 as f32)],
-        )?;
+        let program = Program::new(device, program_code(RESAMPLE_PROGRAM + filter as usize)?)?;
         let texture = texture(device, size, format)?;
         let view = view(device, &texture, format)?;
         Ok(Self {
@@ -971,8 +783,7 @@ fn middle_oversized(capacity: (u32, u32), active: (u32, u32)) -> bool {
     texels(capacity).saturating_sub(texels(active)) > u64::from(SPARE_TEXELS)
 }
 
-/// Full viewport pixel shader passes from one texture, compiled at startup with the
-/// d3dcompiler that ships with windows.
+/// Full viewport pixel shader passes from one texture.
 struct Program {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -983,6 +794,7 @@ struct Program {
 
 // Keep only the compiled bytes across capture restarts. The device and all shader objects
 // still belong to one program. Each cache slot has fixed source, entry points and defines.
+#[cfg(any(test, not(hdrkit_prebuilt)))]
 struct Bytecode {
     vertex: &'static [u8],
     pixels: Box<[Box<[u8]>]>,
@@ -1000,11 +812,13 @@ fn cached<T>(slot: &OnceLock<T>, build: impl FnOnce() -> Result<T>) -> Result<&T
 // A cold shader build is expensive enough to wait for. Keep a separate
 // gate per program so different filters can compile in parallel after
 // sharing the vertex shader. Warm lookups never take the mutex.
+#[cfg(any(test, not(hdrkit_prebuilt)))]
 struct Compilation<T> {
     code: OnceLock<T>,
     gate: Mutex<()>,
 }
 
+#[cfg(any(test, not(hdrkit_prebuilt)))]
 impl<T> Compilation<T> {
     const fn new() -> Self {
         Self { code: OnceLock::new(), gate: Mutex::new(()) }
@@ -1023,6 +837,8 @@ impl<T> Compilation<T> {
 // The device needs the signatures and instructions, not the reflection
 // tables. Strip them once on cold build, never on a capture restart.
 // This is strictly optional: a failed strip must not lose a valid shader.
+// build.rs keeps the same bytes.
+#[cfg(any(test, not(hdrkit_prebuilt)))]
 fn shader_bytes(blob: &ID3DBlob) -> Box<[u8]> {
     let full = bytes(blob);
     let compact =
@@ -1031,24 +847,26 @@ fn shader_bytes(blob: &ID3DBlob) -> Box<[u8]> {
     Box::from(smaller.unwrap_or(full))
 }
 
+#[cfg(any(test, not(hdrkit_prebuilt)))]
 impl Bytecode {
-    fn new(source: &str, entries: &[PCSTR], defines: &[(PCSTR, f32)]) -> Result<Self> {
+    // build.rs compiles the same entry points with the same macros.
+    fn new(program: usize) -> Result<Self> {
         // The fullscreen triangle doesn't depend on a filter or a pixel shader.
         static TRIANGLE: Compilation<Box<[u8]>> = Compilation::new();
         let vertex = TRIANGLE.get(|| {
             let blob = unsafe { compile(VERTEX, s!("vs"), s!("vs_5_0"), &[D3D_SHADER_MACRO::default()])? };
             Ok(shader_bytes(&blob))
         })?;
-        let values: Vec<String> = defines.iter().map(|(_, v)| format!("{v:e}\0")).collect();
-        let mut macros: Vec<D3D_SHADER_MACRO> = defines
+        let (source, entries, filter) = PROGRAMS[program];
+        let value = filter.map(|v| format!("{v:e}\0"));
+        let mut macros: Vec<D3D_SHADER_MACRO> = value
             .iter()
-            .zip(&values)
-            .map(|((name, _), value)| D3D_SHADER_MACRO { Name: *name, Definition: PCSTR(value.as_ptr()) })
+            .map(|value| D3D_SHADER_MACRO { Name: s!("FILTER"), Definition: PCSTR(value.as_ptr()) })
             .collect();
         macros.push(D3D_SHADER_MACRO::default());
         let mut pixels = Vec::with_capacity(entries.len());
-        for &entry in entries {
-            let blob = unsafe { compile(source, entry, s!("ps_5_0"), &macros)? };
+        for entry in entries {
+            let blob = unsafe { compile(source, PCSTR(entry.as_ptr()), s!("ps_5_0"), &macros)? };
             pixels.push(shader_bytes(&blob));
         }
         Ok(Self { vertex, pixels: pixels.into_boxed_slice() })
@@ -1056,21 +874,14 @@ impl Bytecode {
 }
 
 impl Program {
-    fn new(
-        device: &ID3D11Device,
-        cache: &Compilation<Bytecode>,
-        source: &str,
-        entries: &[PCSTR],
-        defines: &[(PCSTR, f32)],
-    ) -> Result<Self> {
-        let code = cache.get(|| Bytecode::new(source, entries, defines))?;
+    fn new<P: AsRef<[u8]>>(device: &ID3D11Device, (vertex, code): (&[u8], &[P])) -> Result<Self> {
         unsafe {
             let mut vs = None;
-            device.CreateVertexShader(code.vertex, None, Some(&mut vs))?;
-            let mut pixels = Vec::with_capacity(entries.len());
-            for pixel in &code.pixels {
+            device.CreateVertexShader(vertex, None, Some(&mut vs))?;
+            let mut pixels = Vec::with_capacity(code.len());
+            for pixel in code {
                 let mut ps = None;
-                device.CreatePixelShader(pixel, None, Some(&mut ps))?;
+                device.CreatePixelShader(pixel.as_ref(), None, Some(&mut ps))?;
                 pixels.push(ps.ok_or(Error::from(E_FAIL))?);
             }
             Ok(Self {
@@ -1161,8 +972,7 @@ const KNEE: f32 = 0.8;
 
 impl Tonemap {
     pub fn new(device: &ID3D11Device, display: Display) -> Result<Self> {
-        static CODE: Compilation<Bytecode> = Compilation::new();
-        let program = Program::new(device, &CODE, TONEMAP, &[s!("sdr")], &[])?;
+        let program = Program::new(device, program_code(TONEMAP_PROGRAM)?)?;
         Ok(Self { program, curve: DrawConstants::new(device)?, values: curve(display), target: None })
     }
 
@@ -1258,8 +1068,7 @@ impl Pq {
         }
         let mut targets = Vec::new();
         targets.try_reserve_exact(count).map_err(|_| Error::from(E_OUTOFMEMORY))?;
-        static CODE: Compilation<Bytecode> = Compilation::new();
-        let program = Program::new(device, &CODE, PQ, &[s!("luma"), s!("chroma")], &[])?;
+        let program = Program::new(device, program_code(PQ_PROGRAM)?)?;
         unsafe {
             let mut sampler = None;
             device.CreateSamplerState(
@@ -1507,6 +1316,7 @@ fn view(device: &ID3D11Device, texture: &ID3D11Texture2D, format: DXGI_FORMAT) -
     view.ok_or(Error::from(E_FAIL))
 }
 
+#[cfg(any(test, not(hdrkit_prebuilt)))]
 unsafe fn compile(source: &str, entry: PCSTR, target: PCSTR, macros: &[D3D_SHADER_MACRO]) -> Result<ID3DBlob> {
     let (mut code, mut errors) = (None, None);
     let compiled = unsafe {
@@ -1531,6 +1341,7 @@ unsafe fn compile(source: &str, entry: PCSTR, target: PCSTR, macros: &[D3D_SHADE
     code.ok_or(Error::from(E_FAIL))
 }
 
+#[cfg(any(test, not(hdrkit_prebuilt)))]
 fn bytes(blob: &ID3DBlob) -> &[u8] {
     unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }
 }
@@ -1593,7 +1404,7 @@ mod tests {
                     let code = slot
                         .get(|| {
                             builds.fetch_add(1, Ordering::Relaxed);
-                            Bytecode::new(TONEMAP, &[s!("sdr")], &[])
+                            Bytecode::new(TONEMAP_PROGRAM)
                         })
                         .unwrap();
                     assert_eq!(code.pixels.len(), 1);
@@ -1658,10 +1469,37 @@ mod tests {
 
     #[test]
     fn different_pixel_programs_share_the_fullscreen_vertex_code() {
-        let tone = Bytecode::new(TONEMAP, &[s!("sdr")], &[]).unwrap();
-        let area = Bytecode::new(RESAMPLE, &[s!("resample")], &[(s!("FILTER"), Filter::Area as u8 as f32)]).unwrap();
+        let tone = Bytecode::new(TONEMAP_PROGRAM).unwrap();
+        let area = Bytecode::new(RESAMPLE_PROGRAM + Filter::Area as usize).unwrap();
         assert_eq!(tone.vertex.as_ptr(), area.vertex.as_ptr());
         assert_ne!(tone.pixels[0], area.pixels[0]);
+    }
+
+    #[test]
+    fn program_indices_match_their_sources() {
+        assert_eq!(PROGRAMS[TONEMAP_PROGRAM].1, ["sdr\0"]);
+        assert_eq!(PROGRAMS[PQ_PROGRAM].1, ["luma\0", "chroma\0"]);
+        for filter in [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos] {
+            let (source, entries, value) = PROGRAMS[RESAMPLE_PROGRAM + filter as usize];
+            assert_eq!((source, entries, value), (RESAMPLE, &["resample\0"][..], Some(filter as u8 as f32)));
+        }
+        assert_eq!(PROGRAMS.len(), RESAMPLE_PROGRAM + 4);
+    }
+
+    // The build script must produce exactly what a run-time compilation
+    // would cache, so prebuilt shaders draw the same pixels.
+    #[cfg(hdrkit_prebuilt)]
+    #[test]
+    fn prebuilt_shaders_match_a_run_time_compilation() {
+        for program in 0..PROGRAMS.len() {
+            let fresh = Bytecode::new(program).unwrap();
+            let (vertex, pixels) = program_code(program).unwrap();
+            assert_eq!(vertex, fresh.vertex);
+            assert_eq!(pixels.len(), fresh.pixels.len());
+            for (built, compiled) in pixels.iter().zip(&fresh.pixels) {
+                assert_eq!(*built, &compiled[..], "program {program}");
+            }
+        }
     }
 
     #[test]

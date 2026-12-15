@@ -21,6 +21,10 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Gdi",
 ] }
 
+# build.rs calls d3dcompiler_47 directly on Windows hosts.
+[build-dependencies]
+windows-link = "0.2.1"
+
 [dev-dependencies]
 # Only the footprint test measures the process. The library itself needs none of these.
 windows = { version = "0.62.2", features = [
