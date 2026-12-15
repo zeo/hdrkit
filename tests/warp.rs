@@ -514,6 +514,7 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
     let inset = RECT { left: 2, top: 2, right: 6, bottom: 6 };
     let crop = RECT { left: -2, top: 0, right: 6, bottom: 8 };
     let small = RECT { left: 2, top: 2, right: 4, bottom: 4 };
+    let three_quarters = RECT { left: 1, top: 1, right: 7, bottom: 7 };
     let mut query = None;
     let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_PIPELINE_STATISTICS, MiscFlags: 0 };
     unsafe { device.CreateQuery(&desc, Some(&mut query)).unwrap() };
@@ -564,6 +565,11 @@ fn scaler_submits_only_the_required_fullscreen_triangles() {
         (Filter::Bilinear, rgba, (6, 6), inset, 1),
         (Filter::Bilinear, fp16, (6, 6), inset, 1),
         (Filter::Bilinear, bgra, (6, 5), inset, 2),
+        (Filter::Bilinear, bgra, (8, 8), three_quarters, 1),
+        (Filter::Bilinear, fp16, (8, 8), three_quarters, 1),
+        (Filter::Bilinear, bgra, (7, 8), three_quarters, 2),
+        (Filter::Bilinear, bgra, (8, 7), three_quarters, 2),
+        (Filter::Area, bgra, (8, 8), three_quarters, 2),
         (Filter::Bilinear, bgra, (8, 7), inset, 2),
         (Filter::Bilinear, bgra, (8, 8), small, 1),
         (Filter::Bilinear, fp16, (8, 8), small, 1),
@@ -1109,6 +1115,7 @@ fn box_reductions_preserve_horizontal_fp16_rounding() {
             (Filter::Area, 16, 10, 8, 5),
             (Filter::Area, 12, 9, 8, 6),
             (Filter::Bilinear, 12, 9, 8, 6),
+            (Filter::Bilinear, 12, 8, 9, 6),
             (Filter::Bilinear, 15, 10, 6, 4),
             (Filter::Bilinear, 14, 7, 4, 2),
             (Filter::Bilinear, 16, 10, 8, 5),
@@ -1145,7 +1152,8 @@ fn bilinear_scrgb_reductions_preserve_signed_zero_and_nonfinite_results() {
         .collect();
     let src = upload(&gpu.0, (256, 256), fp, &pixels);
     let reference = upload_with_extra_mip(&gpu.0, (256, 256), fp, &pixels, true);
-    for (width, reduced) in [(256, 128), (252, 168), (250, 100), (252, 84), (252, 72), (256, 64), (250, 50), (252, 42)]
+    for (width, reduced) in
+        [(256, 128), (256, 192), (252, 168), (250, 100), (252, 84), (252, 72), (256, 64), (250, 50), (252, 42)]
     {
         let size = (reduced, reduced);
         let dest = RECT { left: 0, top: 0, right: reduced as i32, bottom: reduced as i32 };
@@ -1158,6 +1166,38 @@ fn bilinear_scrgb_reductions_preserve_signed_zero_and_nonfinite_results() {
         let output = scaler.apply(&src, (width, width), dest).unwrap();
         assert!(!scaler.release_scratch());
         check_pixels(&gpu, &output, row, &expected);
+    }
+}
+
+#[test]
+fn bilinear_1440p_to_1080p_matches_two_pass_scrgb_at_every_pixel() {
+    let gpu = warp();
+    let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let size = (2560, 1440);
+    let dest = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    let mut scaler = Scaler::new(&gpu.0, Filter::Bilinear, (1920, 1080), fp).unwrap();
+    // Vary both axes, including negative values and highlights, without
+    // synthesizing a whole desktop one pixel at a time in debug builds.
+    let strip: Vec<_> = (0..2560 * 8)
+        .flat_map(|i| {
+            let v = (i * 73 % 4096 + 1) as f32;
+            [half(v / 512.0), 0x8000 | half(1.0 / v), half(v / 4096.0), half(1.0)]
+        })
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let pixels = strip.repeat(180);
+    let run = |scaler: &mut Scaler, extra_mip| {
+        let input = upload_with_extra_mip(&gpu.0, size, fp, &pixels, extra_mip);
+        let frame = scaler.apply(&input, size, dest).unwrap();
+        assert_eq!(scaler.release_scratch(), extra_mip);
+        read(&gpu, &frame)
+    };
+    let (baseline, before_pitch) = run(&mut scaler, true);
+    let (direct, after_pitch) = run(&mut scaler, false);
+    for y in 0..1080 {
+        let before = &baseline[y * before_pitch..][..1920 * 8];
+        let after = &direct[y * after_pitch..][..1920 * 8];
+        assert!(before == after, "FP16 mismatch at row {y}");
     }
 }
 

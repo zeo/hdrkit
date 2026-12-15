@@ -318,7 +318,9 @@ float4 resample(float4 position : SV_Position) : SV_Target {
         // Area's offset includes half a pixel, so this gives the left/top
         // edge. For bilinear, floor(center - 0.5) gives the left/top
         // sample and its fractional part gives the right/bottom weight.
-        float2 edge = (position.xy - offset) * scale;
+        // Preserve the two-pass center rounding before subtracting 0.5
+        // for ratios like 4:3 that have no exact binary representation.
+        precise float2 edge = (position.xy - offset) * scale;
         if (FILTER == 0) edge -= 0.5;
         int3 p = int3(edge, 0);
         float4 tl = frame.Load(p);
@@ -406,7 +408,7 @@ impl Filter {
             || (self == Self::Bilinear && output > 0 && input.is_multiple_of(output) && input / output % 2 == 1)
     }
 
-    // Each axis touches just two texels per output, with exact edge positions.
+    // Each axis touches just two texels per output with no edge clamping.
     fn box_scale(self, source: (u32, u32), dest: (u32, u32), format: DXGI_FORMAT) -> Option<f32> {
         if !matches!(self, Self::Bilinear | Self::Area) {
             return None;
@@ -419,6 +421,11 @@ impl Filter {
         } else if fits(3, 2) {
             Some(1.5)
         } else if self == Self::Bilinear {
+            // At 4:3 even the outermost centers are 2/3 of a texel
+            // inside the source, so both neighbors are always in bounds.
+            if fits(4, 3) {
+                return Some(4.0 / 3.0);
+            }
             if dest.1 > source.1 / 2 {
                 return None;
             }
@@ -662,7 +669,8 @@ impl Scaler {
         let between = (width.min(dst.Width.next_multiple_of(2)), content.1);
         if resize || src.Format != dst.Format {
             let (sx, sy, taps) = if let Some(scale) = box_scale {
-                let average = ((2.0 * scale) as u32).is_multiple_of(4);
+                let integer = scale as u32;
+                let average = integer.is_multiple_of(2) && scale == integer as f32;
                 (scale, scale, if average { -1.0 } else { -2.0 })
             } else if resize {
                 let sx = content.0 as f32 / width as f32;
