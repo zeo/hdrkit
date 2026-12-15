@@ -189,9 +189,7 @@ fn unchanged_color_constants_are_rebound_after_another_draw() {
     }
 }
 
-#[test]
-fn rejected_inputs_do_not_rotate_encoder_targets_or_replace_the_sdr_cache() {
-    let gpu = warp();
+fn staging_input(device: &ID3D11Device) -> ID3D11Texture2D {
     // A real staging texture can be read back, but not sampled by a shader.
     let desc = D3D11_TEXTURE2D_DESC {
         Width: 4,
@@ -205,8 +203,38 @@ fn rejected_inputs_do_not_rotate_encoder_targets_or_replace_the_sdr_cache() {
         ..Default::default()
     };
     let mut invalid = None;
-    unsafe { gpu.0.CreateTexture2D(&desc, None, Some(&mut invalid)).unwrap() };
-    let invalid = invalid.unwrap();
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut invalid)).unwrap() };
+    invalid.unwrap()
+}
+
+#[test]
+fn rejected_resizes_neither_allocate_scratch_nor_reset_its_retirement() {
+    let gpu = warp();
+    let grey = scrgb(&gpu.0, 100.0);
+    let invalid = staging_input(&gpu.0);
+    let full = RECT { left: 0, top: 0, right: 2, bottom: 2 };
+    let mut scaler = Scaler::new(&gpu.0, Filter::Area, (2, 2), DXGI_FORMAT_R16G16B16A16_FLOAT).unwrap();
+    // A 3x3 capture needs both passes. A staging input must not allocate
+    // scratch or reset the direct-frame count while scratch is retiring.
+    assert!(scaler.apply(&invalid, (3, 3), full).is_err());
+    assert!(!scaler.release_scratch());
+    let large = upload(&gpu.0, (3, 3), DXGI_FORMAT_R16G16B16A16_FLOAT, &[0; 3 * 3 * 8]);
+    scaler.apply(&large, (3, 3), full).unwrap();
+    for _ in 0..59 {
+        scaler.apply(&grey, (2, 2), full).unwrap();
+    }
+    assert!(scaler.apply(&invalid, (3, 3), full).is_err());
+    let restored = scaler.apply(&grey, (2, 2), full).unwrap();
+    assert!(!scaler.release_scratch());
+    let (bytes, pitch) = read(&gpu, &grey);
+    let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..16]).copied().collect();
+    check_pixels(&gpu, &restored, 16, &expected);
+}
+
+#[test]
+fn rejected_inputs_do_not_rotate_encoder_targets_or_replace_the_sdr_cache() {
+    let gpu = warp();
+    let invalid = staging_input(&gpu.0);
     let grey = scrgb(&gpu.0, 100.0);
     let bright = scrgb(&gpu.0, 800.0);
     let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();

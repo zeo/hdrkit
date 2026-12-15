@@ -548,6 +548,9 @@ impl Scaler {
                 return Ok(self.output.0.clone());
             }
         }
+        // An unreadable resize must not replace a usable intermediate,
+        // expand a compact crop or interrupt retirement after direct draws.
+        let input = self.program.input_view(source)?;
         self.direct_frames = 0;
         let (output, target_view, target) = &self.output;
         let extent = ((dest.right - dest.left).max(1) as u32, (dest.bottom - dest.top).max(1) as u32);
@@ -600,7 +603,7 @@ impl Scaler {
         let offset = -(origin as f32);
         let across = [shift as f32, offset, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
         let down = [left as f32, dest.top as f32, sy, offset, 0.0, 1.0, content.1 as f32, taps(sy)];
-        self.program.draw(source, |c| self.pass.bind(c, across), &[(0, &middle.target, visible)])?;
+        self.program.draw_view(input, |c| self.pass.bind(c, across), &[(0, &middle.target, visible)])?;
         let setup = |c: &ID3D11DeviceContext| unsafe {
             if !covers_target(dest, *target) {
                 c.ClearRenderTargetView(target_view, &[0.0, 0.0, 0.0, 1.0]);
