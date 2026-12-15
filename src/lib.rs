@@ -648,7 +648,7 @@ impl Scaler {
         }
         let c = &self.program.context;
         unsafe {
-            let lock: ID3D11Multithread = c.cast()?;
+            let lock = self.program.context_lock()?;
             lock.Enter();
             if whole {
                 c.CopyResource(output, source);
@@ -768,6 +768,7 @@ fn middle_oversized(capacity: (u32, u32), active: (u32, u32)) -> bool {
 struct Program {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    multithread: OnceLock<ID3D11Multithread>,
     vertex: ID3D11VertexShader,
     pixels: Vec<ID3D11PixelShader>,
 }
@@ -779,13 +780,13 @@ struct Bytecode {
     pixels: Box<[Box<[u8]>]>,
 }
 
-// A failed compile is retryable. Concurrent first users can race to publish identical bytes.
+// Failed builds are retryable. Concurrent first users may race to publish equivalent values.
 fn cached<T>(slot: &OnceLock<T>, build: impl FnOnce() -> Result<T>) -> Result<&T> {
-    if let Some(code) = slot.get() {
-        return Ok(code);
+    if let Some(value) = slot.get() {
+        return Ok(value);
     }
-    let code = build()?;
-    Ok(slot.get_or_init(|| code))
+    let value = build()?;
+    Ok(slot.get_or_init(|| value))
 }
 
 impl Bytecode {
@@ -833,10 +834,17 @@ impl Program {
             Ok(Self {
                 device: device.clone(),
                 context: device.GetImmediateContext()?,
+                multithread: OnceLock::new(),
                 vertex: vs.ok_or(Error::from(E_FAIL))?,
                 pixels,
             })
         }
+    }
+
+    // Cache the interface for this context, never the acquired lock.
+    // Keep lookup lazy so a failed query still surfaces on draw and can retry.
+    fn context_lock(&self) -> Result<&ID3D11Multithread> {
+        cached(&self.multithread, || self.context.cast())
     }
 
     /// Runs pixel shader `i` into each `(i, target, viewport)` with `source` bound to t0.
@@ -863,7 +871,7 @@ impl Program {
     ) -> Result<()> {
         unsafe {
             // encoders behind an IMFDXGIDeviceManager use the immediate context from their own threads
-            let lock: ID3D11Multithread = self.context.cast()?;
+            let lock = self.context_lock()?;
             lock.Enter();
             let c = &self.context;
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1200,6 +1208,14 @@ fn rolloff(display: Display) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_lookups_retry_and_a_success_is_reused() {
+        let slot = OnceLock::new();
+        assert!(cached(&slot, || Err(Error::from(E_FAIL))).is_err());
+        assert_eq!(*cached(&slot, || Ok(42)).unwrap(), 42);
+        assert_eq!(*cached(&slot, || panic!("duplicate lookup")).unwrap(), 42);
+    }
 
     #[test]
     fn different_pixel_programs_share_the_fullscreen_vertex_code() {
