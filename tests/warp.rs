@@ -423,13 +423,14 @@ fn switching_outputs_can_release_inactive_targets_without_recycling_held_frames(
     check_pixels(&gpu, &held_hdr, 4, &hdr);
 }
 
-// Exercise the same converters and capture size under both retention
-// policies. Hash only live bytes; P010 includes the half-height UV plane.
+// Each trial starts with a warm HDR session, switches to SDR for eight
+// frames, then back to HDR for two full turns of the four-target ring.
 fn mixed_output_run(size: (u32, u32)) {
-    use std::hash::{DefaultHasher, Hasher};
+    use std::io::Write;
     use std::time::Instant;
 
     let gpu = warp();
+    let event = batch_event(&gpu.0);
     let (width, height) = size;
     let full = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
     let row: Vec<_> = (0..width)
@@ -440,52 +441,88 @@ fn mixed_output_run(size: (u32, u32)) {
         .flat_map(u16::to_le_bytes)
         .collect();
     let source = upload(&gpu.0, size, DXGI_FORMAT_R16G16B16A16_FLOAT, &row.repeat(height as usize));
-    let run = |trim: bool| {
-        let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();
-        let mut pq = Pq::new(&gpu.0, size, 4).unwrap();
-        // Warm both programs and synchronize outside the measured switches.
-        tonemap.apply(&source).unwrap();
-        read(&gpu, &pq.convert(&source, size, full, None).unwrap());
-        let mut hashes = Vec::new();
-        for hdr in [false, true, false, true] {
+    let row: Vec<_> = (0..width).flat_map(|x| [x as u8, 128, 255 - x as u8, 255]).collect();
+    let desktop = upload(&gpu.0, size, DXGI_FORMAT_B8G8R8A8_UNORM, &row.repeat(height as usize));
+    let elapsed = |start: Instant| {
+        let submitted = start.elapsed();
+        finish_batch(&gpu.1, &event);
+        [submitted.as_micros(), start.elapsed().as_micros()]
+    };
+    // Keep CPU reference bytes, never texture handles, across switches.
+    let mut reference: [Option<Vec<u8>>; 3] = [None, None, None];
+    let mut check = |index: usize, output: ID3D11Texture2D, row: usize| {
+        if let Some(expected) = &reference[index] {
+            check_pixels(&gpu, &output, row, expected);
+        } else {
+            let (bytes, pitch) = read(&gpu, &output);
+            reference[index] = Some(bytes.chunks_exact(pitch).flat_map(|r| &r[..row]).copied().collect::<Vec<_>>());
+        }
+    };
+    // Alternate policy order. Build only one session at a time so an
+    // unrelated ring isn't held throughout the release measurements.
+    let mut samples = [[[[0u128; 2]; 2]; 2]; 5];
+    for (i, pair) in samples.iter_mut().enumerate() {
+        for policy in [i % 2, 1 - i % 2] {
+            let trim = policy == 1;
+            let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();
+            let mut pq = Pq::new(&gpu.0, size, 4).unwrap();
+            tonemap.apply(&source).unwrap();
+            pq.convert(&source, size, full, None).unwrap();
+            finish_batch(&gpu.1, &event);
+            // No dormant SDR target when the release policy starts in HDR.
+            if trim {
+                assert!(tonemap.release_target());
+            }
+
             let start = Instant::now();
             if trim {
-                if hdr {
-                    assert!(tonemap.release_target());
-                } else {
-                    assert_eq!(pq.release_targets(), 4);
-                }
+                assert_eq!(pq.release_targets(), 4);
             }
-            let mut draw = || {
-                if hdr {
-                    pq.convert(&source, size, full, None).unwrap()
-                } else {
-                    tonemap.apply(&source).unwrap()
-                }
-            };
-            let mut output = draw();
             for _ in 1..8 {
-                output = draw();
+                tonemap.apply(&source).unwrap();
             }
-            let (bytes, pitch) = read(&gpu, &output);
-            let elapsed = start.elapsed();
-            let live = width as usize * if hdr { 2 } else { 4 };
-            let mut hash = DefaultHasher::new();
-            for row in bytes.chunks_exact(pitch) {
-                hash.write(&row[..live]);
+            let sdr = tonemap.apply(&source).unwrap();
+            pair[policy][0] = elapsed(start);
+            check(0, sdr, width as usize * 4);
+
+            let start = Instant::now();
+            if trim {
+                assert!(tonemap.release_target());
             }
-            hashes.push(hash.finish());
-            println!("WARP {size:?} trim={trim} HDR={hdr}: switch + 8 frames + readback {elapsed:?}");
+            for _ in 0..3 {
+                pq.convert(&desktop, size, full, Some(203.0)).unwrap();
+                pq.convert(&source, size, full, None).unwrap();
+            }
+            let from_srgb = pq.convert(&desktop, size, full, Some(203.0)).unwrap();
+            let from_scrgb = pq.convert(&source, size, full, None).unwrap();
+            pair[policy][1] = elapsed(start);
+            assert_ne!(from_srgb, from_scrgb);
+            check(1, from_srgb, width as usize * 2);
+            check(2, from_scrgb, width as usize * 2);
+            assert_eq!(pq.release_targets(), 4);
+            assert_eq!(tonemap.release_target(), !trim);
         }
-        hashes
-    };
-    let retained = run(false);
-    assert_eq!(retained, run(true));
+    }
+    assert!(reference[1] != reference[2]);
+    for (mode, label) in ["SDR", "HDR"].into_iter().enumerate() {
+        let medians = |policy: usize| {
+            [0, 1].map(|metric| {
+                let mut values = samples.map(|pair| pair[policy][mode][metric]);
+                values.sort_unstable();
+                values[values.len() / 2]
+            })
+        };
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "WARP {size:?} switch to {label} median of 5 x 8 frames [submit, complete] us: retained {:?}, released {:?}",
+            medians(0), medians(1)
+        );
+    }
 }
 
 #[test]
 fn mixed_outputs_match_with_or_without_target_retirement() {
-    mixed_output_run((64, 36));
+    mixed_output_run((1280, 720));
 }
 
 #[test]
@@ -1443,8 +1480,14 @@ fn bilinear_scrgb_reductions_preserve_signed_zero_and_nonfinite_results() {
     }
 }
 
-// An event query completes once prior commands finish, without copying
-// the whole FP16 image back to the CPU in the timed region.
+fn batch_event(device: &ID3D11Device) -> ID3D11Query {
+    let mut event = None;
+    let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+    unsafe { device.CreateQuery(&desc, Some(&mut event)).unwrap() };
+    event.unwrap()
+}
+
+// Wait for prior commands without copying frames back in the timed region.
 fn finish_batch(context: &ID3D11DeviceContext, event: &ID3D11Query) {
     use hdrkit::windows::core::Interface;
     use hdrkit::windows::Win32::Foundation::S_OK;
@@ -1483,10 +1526,7 @@ fn bilinear_batches(size: (u32, u32)) {
         .collect();
     assert!(size.1.is_multiple_of(8));
     let pixels = strip.repeat(size.1 as usize / 8);
-    let mut event = None;
-    let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
-    unsafe { gpu.0.CreateQuery(&desc, Some(&mut event)).unwrap() };
-    let event = event.unwrap();
+    let event = batch_event(&gpu.0);
 
     // An unused second mip forces the reference path with identical mip
     // zero. Warm shaders, textures and bindings before either measurement.

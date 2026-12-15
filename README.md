@@ -59,10 +59,13 @@ The benchmark alternates direct and two-pass scaling to 1080p. An unused extra i
 To compare retaining vs. releasing targets across SDR/HDR switches on Windows:
 
 ```
-cargo test --release --test warp benchmark_mixed_outputs_4k -- --ignored --nocapture
+cargo test --release --test warp mixed_outputs_match -- --nocapture --test-threads=1
+cargo test --release --test warp benchmark_mixed_outputs_4k -- --ignored --nocapture --test-threads=1
 ```
 
-This opt-in software-renderer benchmark checks output hashes and times each switch, eight conversions and one synchronous readback together. Both programs are warm. Compare repeated runs on the same machine; this is not hardware GPU time. The regular suite exercises both policies at 64×36 without a timing threshold.
+The regular 720p test and opt-in 4K run alternate policy order over five trials. Each warm session switches to SDR for eight scRGB frames, then to HDR for eight alternating sRGB and scRGB inputs. The medians include retirement and reallocation where applicable. Submission stops after the eighth frame; completion waits for a D3D11 event. Readback and byte comparisons of the final BGRA frame and both P010 input cases are outside the timers. These are WARP wall times, not hardware GPU measurements or performance thresholds.
+
+At 1280×720, retaining the BGRA target and all four P010 targets needs 14,745,600 bytes of tightly packed output pixels. Releasing inactive targets leaves 3,686,400 in SDR or 11,059,200 in HDR after refill. This counts only the converter outputs, not the capture textures, driver overhead or any frames a caller keeps.
 
 ## limits
 
