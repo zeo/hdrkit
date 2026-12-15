@@ -1123,7 +1123,7 @@ fn two_pass_constants_rebind_after_context_changes_and_follow_each_axis() {
 }
 
 #[test]
-fn growing_and_shrinking_window_rows_match_fresh_scalers() {
+fn growing_and_shrinking_windows_match_fresh_scalers() {
     let gpu = warp();
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;
     let pixels: Vec<_> = (0..35 * 30).flat_map(|i| [i as u8, (i * 13) as u8, (i * 17) as u8, 255]).collect();
@@ -1131,14 +1131,22 @@ fn growing_and_shrinking_window_rows_match_fresh_scalers() {
     let dest = RECT { left: 0, top: 0, right: 24, bottom: 12 };
     for filter in [Filter::Bicubic, Filter::Lanczos, Filter::Area] {
         let new = || Scaler::new(&gpu.0, filter, (24, 12), format).unwrap();
-        let mut reused = new();
-        for height in (13..=30).chain((13..30).rev()) {
-            let content = (35, height);
+        let compare = |reused: &mut Scaler, content, dest| {
             let fresh = new().apply(&source, content, dest).unwrap();
             let (bytes, pitch) = read(&gpu, &fresh);
             let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..96]).copied().collect();
             let frame = reused.apply(&source, content, dest).unwrap();
             check_pixels(&gpu, &frame, 96, &expected);
+        };
+        let mut rows = new();
+        for height in (13..=30).chain((13..30).rev()) {
+            compare(&mut rows, (35, height), dest);
+        }
+        let mut columns = new();
+        for width in (9..=24).chain((9..24).rev()) {
+            let left = if width % 3 == 0 { -2 } else { (24 - width) / 2 };
+            let dest = RECT { left, right: left + width, ..dest };
+            compare(&mut columns, (width as u32 + 11, 30), dest);
         }
     }
 }

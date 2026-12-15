@@ -699,22 +699,17 @@ impl Scaler {
             } else {
                 scratch_rows(capacity, desc.Width, extent.1, target.1).max(rows)
             };
-            // Don't pad a cold allocation, a compact portrait crop or
-            // a width change. Only anticipate growth of a live full strip.
-            let previous = if self.middle.is_some()
-                && capacity.0 == self.capacity.0
-                && u32::from(self.middle_rows) == self.capacity.1
-                && height == capacity.1
-            {
-                self.capacity.1
-            } else {
-                0
-            };
-            let (height, (view, input)) = allocate_rows(capacity.0, previous, height, |rows| {
-                let texture = texture(&self.program.device, (capacity.0, rows), DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-                let view = view(&self.program.device, &texture, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-                Ok((view, self.program.input_view(&texture)?))
-            })?;
+            // Reserve only between live, full-height intermediates. Keep
+            // both ends of a compact portrait transition exact.
+            let previous =
+                (self.middle.is_some() && u32::from(self.middle_rows) == self.capacity.1 && height == capacity.1)
+                    .then_some(self.capacity);
+            let (size, (view, input)) =
+                allocate_scratch((capacity.0, height), previous, target.0.next_multiple_of(2), |size| {
+                    let texture = texture(&self.program.device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+                    let view = view(&self.program.device, &texture, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+                    Ok((view, self.program.input_view(&texture)?))
+                })?;
             // Each axis can keep its own constants across frames. Move the
             // vertical buffer on resize, but retire it along with scratch.
             let vertical = match self.middle.take() {
@@ -722,8 +717,8 @@ impl Scaler {
                 None => DrawConstants::new(&self.program.device).ok(),
             };
             self.middle = Some(Scratch { input, target: view, vertical });
-            self.capacity = (capacity.0, capacity.1.max(height));
-            self.middle_rows = height as u16;
+            self.capacity = (size.0, capacity.1.max(size.1));
+            self.middle_rows = size.1 as u16;
         }
         let middle = self.middle.as_mut().expect("created");
         let taps = |scale| self.filter.area_taps(scale, desc.Format);
@@ -947,17 +942,25 @@ fn middle_fits(capacity: (u32, u32), active: (u32, u32)) -> bool {
 // 64 KiB of RGBA16F covers four 1920-wide rows or two at 3840.
 const SPARE_TEXELS: u32 = 64 * 1024 / 8;
 
-// A window being dragged taller used to create two new views and a
-// texture on every row. Grow in steps within the same 64 KiB reuse
-// allowance. A speculative allocation must never make a frame fail.
-fn allocate_rows<T>(width: u32, previous: u32, required: u32, make: impl Fn(u32) -> Result<T>) -> Result<(u32, T)> {
-    if previous != 0 && required > previous {
-        let step = (SPARE_TEXELS / width).min(8);
-        let padded = (previous + step).min(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION);
-        if padded > required {
-            if let Ok(value) = make(padded) {
-                return Ok((padded, value));
-            }
+// A window can grow by one row or a pair of letterbox columns per frame.
+// Only reserve when the other axis is an exact fit: both axes share one
+// 64 KiB allowance. A failed reserve must never make a frame fail.
+fn allocate_scratch<T>(
+    required: (u32, u32),
+    previous: Option<(u32, u32)>,
+    max_width: u32,
+    mut make: impl FnMut((u32, u32)) -> Result<T>,
+) -> Result<((u32, u32), T)> {
+    let (width, height) = required;
+    let step = |span: u32| (SPARE_TEXELS / span).min(8);
+    let padded = match previous {
+        Some((w, h)) if h == height && w < width => ((w + step(h)).min(max_width), h),
+        Some((w, h)) if w == width && h < height => (w, (h + step(w)).min(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)),
+        _ => required,
+    };
+    if padded.0 > width || padded.1 > height {
+        if let Ok(value) = make(padded) {
+            return Ok((padded, value));
         }
     }
     Ok((required, make(required)?))
@@ -1838,6 +1841,61 @@ mod tests {
     }
 
     #[test]
+    fn widening_letterbox_reuses_views_without_padding_a_compact_crop() {
+        let device = warp_device();
+        let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let window = texture(&device, (64, 1440), format).unwrap();
+        let mut scaler = Scaler::new(&device, Filter::Lanczos, (48, 1080), format).unwrap();
+        let mut last = None;
+        let mut replacements = 0;
+        for width in (24..=48).step_by(2) {
+            let dest = RECT { left: (48 - width) / 2, top: 0, right: (48 + width) / 2, bottom: 1080 };
+            scaler.apply(&window, (width as u32 * 4 / 3, 1440), dest).unwrap();
+            let view = &scaler.middle.as_ref().unwrap().input;
+            if last.as_ref() != Some(view) {
+                last = Some(view.clone());
+                replacements += 1;
+            }
+            assert!(middle_fits(scaler.capacity, (width as u32, 1440)));
+        }
+        assert_eq!(replacements, 6);
+        assert_eq!(scaler.capacity, (48, 1440));
+
+        let mut portrait = Scaler::new(&device, Filter::Lanczos, (48, 90), format).unwrap();
+        for width in 32..=40 {
+            let dest = RECT { left: 0, top: -300, right: width, bottom: 600 };
+            portrait.apply(&window, (64, 1440), dest).unwrap();
+            assert!(portrait.middle_rows < 720);
+            assert_eq!(portrait.capacity, (width as u32, 1440));
+        }
+    }
+
+    #[test]
+    fn width_and_height_growth_share_one_allowance() {
+        let mut previous = None;
+        for size in [(1200, 1440), (1202, 1440), (1202, 1441), (1202, 1442), (1203, 1443), (1204, 1443)] {
+            let (actual, _) = allocate_scratch(size, previous, 1920, Ok).unwrap();
+            assert!(middle_fits(actual, size));
+            if size == (1202, 1441) || size == (1203, 1443) {
+                assert_eq!(actual, size);
+            }
+            previous = Some(actual);
+        }
+        let exact = (1890, 1440);
+        let mut attempts = Vec::new();
+        let (size, ()) = allocate_scratch(exact, Some((1888, 1440)), 1920, |size| {
+            attempts.push(size);
+            if size != exact {
+                return Err(Error::from(E_OUTOFMEMORY));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(size, exact);
+        assert_eq!(attempts, [(1893, 1440), exact]);
+    }
+
+    #[test]
     fn direct_frames_retire_the_expansion_hint_even_after_early_eviction() {
         let device = warp_device();
         let portrait = texture(&device, (31, 129), DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
@@ -1862,7 +1920,11 @@ mod tests {
 
     #[test]
     fn scratch_growth_is_bounded_and_retries_the_exact_size() {
-        let rows = |width, previous, required| allocate_rows(width, previous, required, Ok).unwrap().0;
+        let rows = |width, previous, required| {
+            let prior = (previous != 0).then_some((width, previous));
+            let (size, _) = allocate_scratch((width, required), prior, width, Ok).unwrap();
+            size.1
+        };
         assert_eq!(rows(1920, 0, 1081), 1081);
         assert_eq!(rows(1920, 1080, 1081), 1084);
         assert_eq!(rows(1920, 1080, 1090), 1090);
@@ -1871,7 +1933,7 @@ mod tests {
         assert_eq!(rows(16, 16382, 16383), 16384);
         assert_eq!(rows(8192, 100, 101), 101);
         let attempts = Cell::new(0);
-        let result = allocate_rows(1920, 1080, 1081, |height| {
+        let result = allocate_scratch((1920, 1081), Some((1920, 1080)), 1920, |(_, height)| {
             attempts.set(attempts.get() + 1);
             if height == 1081 {
                 Ok(height)
@@ -1879,7 +1941,7 @@ mod tests {
                 Err(Error::from(E_OUTOFMEMORY))
             }
         });
-        assert_eq!(result.unwrap(), (1081, 1081));
+        assert_eq!(result.unwrap(), ((1920, 1081), 1081));
         assert_eq!(attempts.get(), 2);
     }
 
