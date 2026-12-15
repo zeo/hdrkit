@@ -460,6 +460,35 @@ fn pq_rejects_invalid_target_rings() {
 }
 
 #[test]
+fn pq_rejects_minimized_destinations_without_refilling_or_advancing_the_ring() {
+    let gpu = warp();
+    let mut pq = Pq::new(&gpu.0, (8, 4), 2).unwrap();
+    let red = upload(&gpu.0, (2, 2), DXGI_FORMAT_R8G8B8A8_UNORM, &[255, 0, 0, 255].repeat(4));
+    let full = RECT { left: 0, top: 0, right: 8, bottom: 4 };
+    let convert = |pq: &mut Pq, dest| pq.convert(&red, (2, 2), dest, Some(203.0));
+    assert_eq!(pq.release_targets(), 2);
+    for dest in [
+        RECT { right: 0, bottom: 0, ..full },
+        RECT { bottom: 1, ..full },
+        RECT { right: D3D11_VIEWPORT_BOUNDS_MAX as i32 + 1, ..full },
+    ] {
+        assert_eq!(convert(&mut pq, dest).unwrap_err().code(), E_INVALIDARG);
+    }
+    assert_eq!(pq.release_targets(), 0);
+
+    // Clipping a solid frame at the left edge should match an inset of
+    // the same visible width, including black padding on both planes.
+    let first = convert(&mut pq, RECT { right: 6, ..full }).unwrap();
+    let (bytes, pitch) = read(&gpu, &first);
+    let expected: Vec<_> = bytes.chunks_exact(pitch).flat_map(|row| &row[..16]).copied().collect();
+    assert_eq!(convert(&mut pq, RECT { left: 8, ..full }).unwrap_err().code(), E_INVALIDARG);
+    let second = convert(&mut pq, RECT { left: -2, right: 6, ..full }).unwrap();
+    assert_ne!(first, second);
+    check_pixels(&gpu, &second, 16, &expected);
+    assert_eq!(convert(&mut pq, full).unwrap(), first);
+}
+
+#[test]
 fn pq_writes_st_2084_codes_with_neutral_chroma() {
     let gpu = warp();
     let mut pq = Pq::new(&gpu.0, (2, 2), 1).unwrap();

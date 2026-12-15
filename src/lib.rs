@@ -1054,6 +1054,19 @@ fn pq_target(device: &ID3D11Device, output: (u32, u32)) -> Result<PqTarget> {
     Ok((texture, luma, chroma))
 }
 
+// Both luma viewport edges must fit D3D11's coordinate range. The
+// chroma plane also needs at least one sample on each axis. A viewport
+// need not fit the output: clipping and negative origins are intentional.
+fn pq_extent(dest: RECT) -> Result<(i32, i32)> {
+    let span = |start: i32, end: i32| {
+        let length = end.checked_sub(start)?;
+        (start >= D3D11_VIEWPORT_BOUNDS_MIN && end <= D3D11_VIEWPORT_BOUNDS_MAX as i32 && length >= 2).then_some(length)
+    };
+    span(dest.left, dest.right).zip(span(dest.top, dest.bottom)).ok_or_else(|| {
+        Error::new(E_INVALIDARG, "P010 destination must be at least 2x2 and within D3D11 viewport bounds")
+    })
+}
+
 /// Writes scRGB FP16 frames, or sRGB ones at a given sdr white, straight into P010 as hdr10: bt.2020
 /// primaries, the PQ curve in absolute nits, limited range. Video processors are free to refuse PQ
 /// output (NVIDIA's does), so the color math and the scaling happen here. `count` targets rotate, so
@@ -1125,6 +1138,8 @@ impl Pq {
 
     /// Scales the `content` region of `source` into `dest` (even pixels) of the next target, black around it.
     /// `sdr_white` marks the source as sRGB and places its white at that many nits.
+    /// Negative origins and partial clipping are allowed. A destination smaller
+    /// than 2x2 or outside D3D11 viewport bounds returns `E_INVALIDARG`.
     /// Only successful conversions advance the ring.
     pub fn convert(
         &mut self,
@@ -1133,16 +1148,16 @@ impl Pq {
         dest: RECT,
         sdr_white: Option<f32>,
     ) -> Result<ID3D11Texture2D> {
+        let (width, height) = pq_extent(dest)?;
         let size = size(source);
         let content = (content.0.clamp(1, size.0), content.1.clamp(1, size.1));
-        let width = (dest.right - dest.left).max(2) as f32;
         // Upscaling an active subregion can place a sample between its
         // final texel and padding. Keep normal sampler clamping on full axes.
         let last = |active, total| if active == total { 1.0 } else { (active as f32 - 0.5) / total as f32 };
         let crop = [
             content.0 as f32 / size.0 as f32,
             content.1 as f32 / size.1 as f32,
-            0.5 / width,
+            0.5 / width as f32,
             sdr_white.unwrap_or(0.0),
             last(content.0, size.0),
             last(content.1, size.1),
@@ -1158,7 +1173,7 @@ impl Pq {
         let (texture, luma, chroma) = &self.targets[self.next];
         let at = |divisor: i32| {
             let corner = (dest.left / divisor, dest.top / divisor);
-            let extent = ((dest.right - dest.left) / divisor, (dest.bottom - dest.top) / divisor);
+            let extent = (width / divisor, height / divisor);
             viewport(corner.0, corner.1, (extent.0 as u32, extent.1 as u32))
         };
         let setup = |c: &ID3D11DeviceContext| unsafe {
@@ -1411,6 +1426,33 @@ mod tests {
         let area = Bytecode::new(RESAMPLE, &[s!("resample")], &[(s!("FILTER"), Filter::Area as u8 as f32)]).unwrap();
         assert_eq!(tone.vertex.as_ptr(), area.vertex.as_ptr());
         assert_ne!(tone.pixels[0], area.pixels[0]);
+    }
+
+    #[test]
+    fn p010_destinations_need_chroma_samples_and_bounded_edges() {
+        let full = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(pq_extent(full).unwrap(), (1920, 1080));
+        assert_eq!(pq_extent(RECT { right: 2, bottom: 2, ..full }).unwrap(), (2, 2));
+        assert_eq!(pq_extent(RECT { left: -3, top: -4, ..full }).unwrap(), (1923, 1084));
+        let min = D3D11_VIEWPORT_BOUNDS_MIN;
+        let max = D3D11_VIEWPORT_BOUNDS_MAX as i32;
+        let bounds = RECT { left: min, top: min, right: max, bottom: max };
+        assert_eq!(pq_extent(bounds).unwrap(), (max - min, max - min));
+        for invalid in [
+            RECT { right: 0, ..full },
+            RECT { bottom: 0, ..full },
+            RECT { right: 1, ..full },
+            RECT { bottom: 1, ..full },
+            RECT { left: 1922, ..full },
+            RECT { top: 1082, ..full },
+            RECT { left: min - 1, ..full },
+            RECT { top: min - 1, ..full },
+            RECT { right: max + 1, ..full },
+            RECT { bottom: max + 1, ..full },
+            RECT { left: i32::MIN, right: i32::MAX, ..full },
+        ] {
+            assert_eq!(pq_extent(invalid).unwrap_err().code(), E_INVALIDARG);
+        }
     }
 
     #[test]
