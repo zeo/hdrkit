@@ -190,6 +190,77 @@ fn switching_outputs_can_release_inactive_targets_without_recycling_held_frames(
     check_pixels(&gpu, &held_hdr, 4, &hdr);
 }
 
+// Exercise the same converters and capture size under both retention
+// policies. Hash only live bytes; P010 includes the half-height UV plane.
+fn mixed_output_run(size: (u32, u32)) {
+    use std::hash::{DefaultHasher, Hasher};
+    use std::time::Instant;
+
+    let gpu = warp();
+    let (width, height) = size;
+    let full = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+    let row: Vec<_> = (0..width)
+        .flat_map(|x| {
+            let t = (x + 1) as f32 / width as f32;
+            [half(t * 12.5), half(1.0 / (1.0 + t)), half(t * 2.5), half(1.0)]
+        })
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let source = upload(&gpu.0, size, DXGI_FORMAT_R16G16B16A16_FLOAT, &row.repeat(height as usize));
+    let run = |trim: bool| {
+        let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();
+        let mut pq = Pq::new(&gpu.0, size, 4).unwrap();
+        // Warm both programs and synchronize outside the measured switches.
+        tonemap.apply(&source).unwrap();
+        read(&gpu, &pq.convert(&source, size, full, None).unwrap());
+        let mut hashes = Vec::new();
+        for hdr in [false, true, false, true] {
+            let start = Instant::now();
+            if trim {
+                if hdr {
+                    assert!(tonemap.release_target());
+                } else {
+                    assert_eq!(pq.release_targets(), 4);
+                }
+            }
+            let mut draw = || {
+                if hdr {
+                    pq.convert(&source, size, full, None).unwrap()
+                } else {
+                    tonemap.apply(&source).unwrap()
+                }
+            };
+            let mut output = draw();
+            for _ in 1..8 {
+                output = draw();
+            }
+            let (bytes, pitch) = read(&gpu, &output);
+            let elapsed = start.elapsed();
+            let live = width as usize * if hdr { 2 } else { 4 };
+            let mut hash = DefaultHasher::new();
+            for row in bytes.chunks_exact(pitch) {
+                hash.write(&row[..live]);
+            }
+            hashes.push(hash.finish());
+            println!("WARP {size:?} trim={trim} HDR={hdr}: switch + 8 frames + readback {elapsed:?}");
+        }
+        hashes
+    };
+    let retained = run(false);
+    assert_eq!(retained, run(true));
+}
+
+#[test]
+fn mixed_outputs_match_with_or_without_target_retirement() {
+    mixed_output_run((64, 36));
+}
+
+#[test]
+#[ignore = "opt-in 4K WARP workload"]
+fn benchmark_mixed_outputs_4k() {
+    mixed_output_run((3840, 2160));
+}
+
 #[test]
 fn pq_rejects_invalid_target_rings() {
     let (device, _) = warp();

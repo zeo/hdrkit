@@ -43,6 +43,14 @@ cargo test
 
 The shader tests run on WARP, so they need no GPU and pass on a headless CI runner. They check that SDR grey 128 survives the tonemap, the panel peak reaches 255, and a followed display draws the same as a tonemap built for it. They compare the PQ codes at 203 and 1000 nits against a separate ST 2084 implementation, require every filter to leave a frame untouched at 1:1, and require area to average one white column in four to a flat 64.
 
+To compare retaining vs. releasing targets across SDR/HDR switches on Windows:
+
+```
+cargo test --release --test warp benchmark_mixed_outputs_4k -- --ignored --nocapture
+```
+
+This opt-in software-renderer benchmark checks output hashes and times each switch, eight conversions and one synchronous readback together. Both programs are warm. Compare repeated runs on the same machine; this is not hardware GPU time. The regular suite exercises both policies at 64×36 without a timing threshold.
+
 ## limits
 
 - Only an NVIDIA GPU and WARP have run it so far. AMD and Intel drivers are untested.
