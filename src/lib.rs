@@ -1153,8 +1153,10 @@ pub struct Pq {
 }
 
 impl Pq {
-    /// Allocates a ring of `count` P010 targets. At least one target is required, and both
-    /// output dimensions must be nonzero and even for the half-resolution chroma plane.
+    /// Sets up a ring of `count` P010 targets. At least one target is required, and both
+    /// output dimensions must be nonzero, even for the half-resolution chroma plane, and at most 16384.
+    /// Each target is allocated by the first conversion that reaches it, so the first `count`
+    /// conversions can fail if allocation fails.
     pub fn new(device: &ID3D11Device, output: (u32, u32), count: usize) -> Result<Self> {
         if count == 0 {
             return Err(Error::new(E_INVALIDARG, "Pq needs at least one target"));
@@ -1163,9 +1165,15 @@ impl Pq {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(Error::new(E_INVALIDARG, "P010 width and height must be nonzero and even"));
         }
+        let limit = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+        if width > limit || height > limit {
+            return Err(Error::new(E_INVALIDARG, "P010 output is larger than 16384 pixels"));
+        }
         let mut targets = Vec::new();
         targets.try_reserve_exact(count).map_err(|_| Error::from(E_OUTOFMEMORY))?;
         let program = Program::new(device, program_code(PQ_PROGRAM)?)?;
+        // a device without P010 render targets or plane views should still fail here
+        pq_target(device, (2, 2))?;
         unsafe {
             let mut sampler = None;
             device.CreateSamplerState(
@@ -1180,9 +1188,6 @@ impl Pq {
                 },
                 Some(&mut sampler),
             )?;
-            for _ in 0..count {
-                targets.push(pq_target(device, output)?);
-            }
             Ok(Self {
                 program,
                 sampler: created(sampler)?,

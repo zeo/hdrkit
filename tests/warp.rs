@@ -397,7 +397,7 @@ fn switching_outputs_can_release_inactive_targets_without_recycling_held_frames(
 
     let held_hdr = pq.convert(&grey, (2, 2), full, None).unwrap();
     let hdr = snapshot(&held_hdr, 4);
-    assert_eq!(pq.release_targets(), 3);
+    assert_eq!(pq.release_targets(), 1);
     assert_eq!(pq.release_targets(), 0);
     assert!(!tonemap.release_target());
     let held_sdr = tonemap.apply(&grey).unwrap();
@@ -467,7 +467,9 @@ fn mixed_output_run(size: (u32, u32)) {
             let mut tonemap = Tonemap::new(&gpu.0, PANEL).unwrap();
             let mut pq = Pq::new(&gpu.0, size, 4).unwrap();
             tonemap.apply(&source).unwrap();
-            pq.convert(&source, size, full, None).unwrap();
+            for _ in 0..4 {
+                pq.convert(&source, size, full, None).unwrap();
+            }
             finish_batch(&gpu.1, &event);
             // No dormant SDR target when the release policy starts in HDR.
             if trim {
@@ -550,6 +552,7 @@ fn pq_startup_run(size: (u32, u32)) {
     let mut warm = Pq::new(&gpu.0, size, 1).unwrap();
     read(&gpu, &warm.convert(&source, size, full, None).unwrap());
     drop(warm);
+    let event = batch_event(&gpu.0);
 
     let mut expected = None;
     let mut times = [[[0u128; 5]; 3]; 2];
@@ -559,6 +562,10 @@ fn pq_startup_run(size: (u32, u32)) {
             let mut pq = Pq::new(&gpu.0, size, 4).unwrap();
             let setup = start.elapsed();
             if refill {
+                for _ in 0..4 {
+                    pq.convert(&source, size, full, None).unwrap();
+                }
+                finish_batch(&gpu.1, &event);
                 assert_eq!(pq.release_targets(), 4);
             }
             let start = Instant::now();
@@ -566,7 +573,7 @@ fn pq_startup_run(size: (u32, u32)) {
             let submit = start.elapsed();
             let (bytes, pitch) = read(&gpu, &output);
             let synced = start.elapsed();
-            assert_eq!(pq.release_targets(), if refill { 1 } else { 4 });
+            assert_eq!(pq.release_targets(), 1);
             let mut hash = DefaultHasher::new();
             for row in bytes.chunks_exact(pitch) {
                 hash.write(&row[..width as usize * 2]);
@@ -587,13 +594,14 @@ fn pq_startup_run(size: (u32, u32)) {
     // Keep one summary in CI logs, even when the harness captures println!.
     let _ = writeln!(
         std::io::stdout().lock(),
-        "WARP PQ {width}x{height} median of 5 [eager setup, first submit, first + readback] us: retained {:?}, released {:?}",
-        medians[0], medians[1]
+        "WARP PQ {width}x{height} median of 5 [setup, first submit, first + readback] us: new {:?}, released {:?}",
+        medians[0],
+        medians[1]
     );
 }
 
 #[test]
-fn pq_first_frame_matches_with_and_without_preallocated_targets() {
+fn pq_first_frame_matches_on_a_new_or_a_released_ring() {
     pq_startup_run((1920, 1080));
 }
 
@@ -609,7 +617,7 @@ fn pq_rejects_invalid_target_rings() {
     let error = |size, count| Pq::new(&device, size, count).err().map(|e| e.code());
     assert_eq!(error((2, 2), 0), Some(E_INVALIDARG));
     assert_eq!(error((2, 2), usize::MAX), Some(E_OUTOFMEMORY));
-    for size in [(0, 2), (2, 0), (3, 2), (2, 3)] {
+    for size in [(0, 2), (2, 0), (3, 2), (2, 3), (16386, 2), (2, 16386)] {
         assert_eq!(error(size, 1), Some(E_INVALIDARG), "{size:?}");
     }
 }
@@ -621,7 +629,7 @@ fn pq_rejects_minimized_destinations_without_refilling_or_advancing_the_ring() {
     let red = upload(&gpu.0, (2, 2), DXGI_FORMAT_R8G8B8A8_UNORM, &[255, 0, 0, 255].repeat(4));
     let full = RECT { left: 0, top: 0, right: 8, bottom: 4 };
     let convert = |pq: &mut Pq, dest| pq.convert(&red, (2, 2), dest, Some(203.0));
-    assert_eq!(pq.release_targets(), 2);
+    assert_eq!(pq.release_targets(), 0);
     for dest in [
         RECT { right: 0, bottom: 0, ..full },
         RECT { bottom: 1, ..full },
@@ -713,7 +721,7 @@ fn offscreen_pq_frames_clear_both_planes_and_respect_held_slots() {
     let convert = |pq: &mut Pq, dest| pq.convert(&red, (2, 2), dest, Some(203.0)).unwrap();
     let reject = |pq: &mut Pq| assert!(pq.convert(&invalid, (2, 2), hidden[0], None).is_err());
     let black = [(64u16 << 6).to_le_bytes().repeat(32), (512u16 << 6).to_le_bytes().repeat(16)].concat();
-    assert_eq!(pq.release_targets(), 3);
+    assert_eq!(pq.release_targets(), 0);
     reject(&mut pq);
     assert_eq!(pq.release_targets(), 0);
     let first = convert(&mut pq, full);
