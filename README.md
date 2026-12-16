@@ -14,6 +14,8 @@ When a capture window grows taller or its letterbox widens, the scaler can reser
 
 Tall portrait crops can use a shorter intermediate when it saves at least half the rows. Panning keeps the same allocation. If a later frame needs more rows without otherwise changing the intermediate size, the scaler expands once and keeps full-height intermediates until scratch is released. Resuming a portrait crop can use a compact window again, at the cost of one more allocation if it stretches again.
 
+A two-pass resize whose intermediate would pass 4 MiB (512Ki FP16 pixels) draws both passes in up to four bands of output rows when that at least halves the intermediate, which then holds one band's source rows plus the filter's margins. Pixels are identical. A 2560×1440 to 1920×1080 resize keeps 377 of 1440 intermediate rows (5.5 MiB instead of 21.1 MiB), 1280×720 to 1920×1080 keeps 273 of 720 (4.0 instead of 10.5 MiB) and Lanczos from 3840×2160 to 1920×1080 keeps 561 of 2160 (8.2 instead of 31.6 MiB). Each extra band costs two draws and a wait before the intermediate is written again. Above that size, a frame that needs more rows draws in bands instead of expanding. A frame drawn from the scaler's own output keeps one full-height pass, because bands reread the source after the output is cleared.
+
 For a smaller window in a larger capture texture, `tonemap.apply_content(&frame, (width, height))` converts just the top-left content without scaling. A 1920×1080 window in a 3840×2160 pool needs a quarter of the output pixels and BGRA storage. Each dimension is clamped to the source with a minimum of one pixel. Changing output dimensions reallocates the target; use `tonemap.apply(&frame)` for a fixed full-frame output during continuous resizing.
 
 When capture pauses, `scaler.release_scratch()` drops the intermediate texture and both views without invalidating the current output. The next two-pass resize allocates scratch on demand. For a longer pause, `scaler.release_output()` also drops the output texture; a caller that still holds the last frame keeps it, and the next `apply` allocates a new output and returns that one from then on. A new scaler checks its size and format but allocates its output on the first frame, so constructing one ahead of time costs no texture. A fully offscreen pan or a destination rounded down to zero width or height clears the output to opaque black without drawing. One-pixel destinations still render. Reversed edges, coordinates outside D3D11 viewport bounds and widths over 16384 return `E_INVALIDARG` without changing the previous output. The scaler also releases unused scratch after 60 consecutive frames that only need a copy, a single pass or a clear. The driver may retain storage while submitted draws finish.
@@ -71,6 +73,12 @@ cargo test --release --test warp benchmark_bilinear_4k -- --ignored --nocapture 
 ```
 
 The benchmark alternates direct and two-pass scaling to 1080p. An unused extra input mip forces the reference path; both sample the same mip-zero pixels. Each result is the median of seven four-frame batches, in microseconds. Submission measures the four calls alone. Completion includes submission and waiting for a D3D11 event. Upload, shader warmup, readback and byte comparison are outside both timers. The test checks scratch use and every output pixel, not a speed threshold. These are software-renderer wall times, not GPU timings.
+
+To compare banded and full-height two-pass scaling of a 1440p scRGB capture into 1080p, and check every output pixel of both across filters, letterboxes, zoomed pans and upscales:
+
+```
+cargo test --release --lib bands_match -- --nocapture --test-threads=1
+```
 
 To compare retaining vs. releasing targets across SDR/HDR switches on Windows:
 

@@ -373,7 +373,8 @@ struct Scratch {
 }
 
 /// Resamples the content of a frame into a rect of a fixed size target, black around it.
-/// Resizing normally uses two separable passes through an intermediate texture.
+/// Resizing normally uses two separable passes through an intermediate texture. Above 4 MiB
+/// the passes can run in up to four bands of output rows that share a shorter intermediate.
 pub struct Scaler {
     filter: Filter,
     format: DXGI_FORMAT,
@@ -534,18 +535,37 @@ impl Scaler {
         let between = (width, content.1);
         let capacity = if middle_fits(self.capacity, between) { self.capacity } else { between };
         let (first, rows) = horizontal_rows(content.1, dest, target.1);
-        if self.middle.is_some() && self.capacity == capacity && rows > u32::from(self.middle_rows) {
+        // bands reread the source after the output is cleared, so a frame
+        // drawn from the output itself keeps one full-height pass
+        let shown = (dest.bottom.min(target.1 as i32) - dest.top.max(0)) as u32;
+        let bandable = extent.1 <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION && source != output;
+        let bands_fit = |scratch: u32| {
+            let band = band_height(content.1, extent.1, scratch);
+            bandable && band > 0 && shown.div_ceil(band) <= MAX_BANDS
+        };
+        if self.middle.is_some()
+            && self.capacity == capacity
+            && rows > u32::from(self.middle_rows)
+            && !(texels(capacity) > u64::from(BAND_TEXELS) && bands_fit(u32::from(self.middle_rows)))
+        {
             // A stretch or a wider source can outgrow the window. Retire
             // it first and expand only once until scratch is released.
             self.middle = None;
             self.expanded = true;
         }
         if self.middle.is_none() || self.capacity != capacity {
-            let height = if self.expanded {
+            let mut height = if self.expanded {
                 capacity.1
             } else {
                 scratch_rows(capacity, desc.Width, extent.1, target.1).max(rows)
             };
+            if bandable && texels((capacity.0, height)) > u64::from(BAND_TEXELS) {
+                let budget = band_height(content.1, extent.1, BAND_TEXELS / capacity.0);
+                let band = band_rows(content.1, extent.1, budget.max(shown.div_ceil(MAX_BANDS)));
+                if band <= height / 2 {
+                    height = band;
+                }
+            }
             // Reserve only between live, full-height intermediates. Keep
             // both ends of a compact portrait transition exact.
             let previous =
@@ -568,28 +588,45 @@ impl Scaler {
             self.middle_rows = size.1 as u16;
         }
         let middle = self.middle.as_mut().expect("created");
+        let scratch = u32::from(self.middle_rows);
         let taps = |scale| self.filter.area_taps(scale, desc.Format);
         let sx = content.0 as f32 / extent.0 as f32;
         let sy = content.1 as f32 / extent.1 as f32;
-        let origin = if u32::from(self.middle_rows) < content.1 { first } else { 0 };
+        let (across_taps, down_taps) = (taps(sx), taps(sy));
         let left = dest.left - shift;
         let (start, columns) = horizontal_columns(left, width, target.0);
-        let visible = viewport(start, (first - origin) as i32, (columns, rows));
-        let offset = -(origin as f32);
-        let across = [shift as f32, offset, sx, 1.0, 1.0, 0.0, content.0 as f32, taps(sx)];
-        let down = [left as f32, dest.top as f32, sy, offset, 0.0, 1.0, content.1 as f32, taps(sy)];
-        self.program.draw_view(input, |c| self.pass.bind(c, across), &[(0, &middle.target, visible)])?;
-        let setup = |c: &ID3D11DeviceContext| unsafe {
-            if !covers_target(dest, *target) {
-                c.ClearRenderTargetView(target_view, &[0.0, 0.0, 0.0, 1.0]);
-            }
-            middle.vertical.as_mut().unwrap_or(&mut self.pass).bind(c, down);
+        let mut clear = !covers_target(dest, *target);
+        // filter source rows first..first + rows into scratch rows from first - origin,
+        // then draw the output rows that `rect` covers from them
+        let mut draw = |first: u32, rows: u32, origin: u32, rect: D3D11_VIEWPORT| {
+            let visible = viewport(start, (first - origin) as i32, (columns, rows));
+            let offset = -(origin as f32);
+            let across = [shift as f32, offset, sx, 1.0, 1.0, 0.0, content.0 as f32, across_taps];
+            let down = [left as f32, dest.top as f32, sy, offset, 0.0, 1.0, content.1 as f32, down_taps];
+            self.program.draw_view(input.clone(), |c| self.pass.bind(c, across), &[(0, &middle.target, visible)])?;
+            let setup = |c: &ID3D11DeviceContext| unsafe {
+                if std::mem::take(&mut clear) {
+                    c.ClearRenderTargetView(target_view, &[0.0, 0.0, 0.0, 1.0]);
+                }
+                middle.vertical.as_mut().unwrap_or(&mut self.pass).bind(c, down);
+            };
+            self.program.draw_view(middle.input.clone(), setup, &[(0, target_view, rect)])
         };
-        self.program.draw_view(
-            middle.input.clone(),
-            setup,
-            &[(0, target_view, viewport(dest.left, dest.top, extent))],
-        )?;
+        if rows <= scratch {
+            let origin = if scratch < content.1 { first } else { 0 };
+            draw(first, rows, origin, viewport(dest.left, dest.top, extent))?;
+        } else {
+            // each band is a pan of the destination onto band-high output rows
+            let band = band_height(content.1, extent.1, scratch) as i32;
+            let bottom = dest.bottom.min(target.1 as i32);
+            for top in (dest.top.max(0)..bottom).step_by(band as usize) {
+                let height = band.min(bottom - top) as u32;
+                let pan = RECT { top: dest.top - top, bottom: dest.bottom - top, ..dest };
+                let (first, rows) = horizontal_rows(content.1, pan, height);
+                debug_assert!(rows <= scratch);
+                draw(first, rows, first, viewport(dest.left, top, (extent.0, height)))?;
+            }
+        }
         Ok(output.clone())
     }
 
@@ -818,8 +855,31 @@ fn allocate_scratch<T>(
 }
 
 fn middle_oversized(capacity: (u32, u32), active: (u32, u32)) -> bool {
-    let texels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
     texels(capacity).saturating_sub(texels(active)) > u64::from(SPARE_TEXELS)
+}
+
+fn texels((width, height): (u32, u32)) -> u64 {
+    u64::from(width) * u64::from(height)
+}
+
+// a resize whose scratch would pass 4 MiB of RGBA16F draws in up to four
+// horizontal bands through one at most half as tall; each extra band costs
+// two draws and a wait before the scratch is written again
+const BAND_TEXELS: u32 = 4 * 1024 * 1024 / 8;
+const MAX_BANDS: u32 = 4;
+
+// horizontal_rows skips more than (p - 3) * source / height - 5 rows for p
+// hidden output rows on each side, so `rows` visible output rows of a
+// destination `height` rows tall never read more source rows than this
+fn band_rows(source: u32, height: u32, rows: u32) -> u32 {
+    let needed = (u64::from(rows) + 6) * u64::from(source);
+    (needed.div_ceil(u64::from(height)) + 9).min(u64::from(u32::MAX)) as u32
+}
+
+// the tallest band whose source rows fit `scratch` rows, or 0
+fn band_height(source: u32, height: u32, scratch: u32) -> u32 {
+    let rows = u64::from(scratch.saturating_sub(9)) * u64::from(height) / u64::from(source);
+    rows.saturating_sub(6).min(u64::from(height)) as u32
 }
 
 /// Full viewport pixel shader passes from one texture.
@@ -1684,6 +1744,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_band_reads_only_source_rows_its_scratch_holds() {
+        for (source, height) in [
+            (1440, 1080),
+            (1439, 1080),
+            (2160, 1080),
+            (720, 1080),
+            (1080, 3414),
+            (129, 400),
+            (93, 49),
+            (16384, 9),
+            (9, 16384),
+        ] {
+            let scale = source as f32 / height as f32;
+            // Lanczos reads the most rows: 3 output pixels when shrinking, 3 texels when growing
+            let radius = 3.0 * scale.max(1.0);
+            let hidden = height as i32 / 3;
+            for (top, target) in [(0, height), (17, height + 40), (-hidden, height / 2 + 1), (1 - height as i32, 7)] {
+                let dest = RECT { left: 0, top, right: 64, bottom: top + height as i32 };
+                let bottom = dest.bottom.min(target as i32);
+                for band in [1, 2, 7, 64, 270, height / 4 + 1] {
+                    let scratch = band_rows(source, height, band);
+                    assert!(band_height(source, height, scratch) >= band.min(height));
+                    for start in (top.max(0)..bottom).step_by(band as usize) {
+                        let shown = band.min((bottom - start) as u32);
+                        let pan = RECT { top: dest.top - start, bottom: dest.bottom - start, ..dest };
+                        let (first, rows) = horizontal_rows(source, pan, shown);
+                        assert!(rows <= scratch && first + rows <= source);
+                        for y in start..start + shown as i32 {
+                            let center = ((y as f32 + 0.5) - top as f32) * scale;
+                            let low = ((center - radius).floor() as i64).clamp(0, source as i64 - 1);
+                            let high = ((center + radius).ceil() as i64 - 1).clamp(0, source as i64 - 1);
+                            assert!(low >= first as i64 && high < (first + rows) as i64, "{source} {height} {y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn warp_device() -> ID3D11Device {
         use windows::Win32::Foundation::HMODULE;
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
@@ -1844,6 +1944,182 @@ mod tests {
         assert!(!middle_fits(size, (640, 360)));
         assert!(middle_oversized(size, (640, 360)));
         assert!(!middle_oversized((640, 360), size));
+    }
+
+    fn patterned(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> ID3D11Texture2D {
+        // a prime period shifts each row against the one above it
+        let pixel = if format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
+        let tile: Vec<u8> = if pixel == 8 {
+            // finite halves below 2 of both signs, including zeros and subnormals
+            (0..251 * 4u32).flat_map(|i| ((i * 7919 + 1) as u16 & 0xbfff).to_le_bytes()).collect()
+        } else {
+            (0..251 * 4u32).map(|i| (i * 97 + 13) as u8).collect()
+        };
+        let count = (size.0 * size.1) as usize;
+        let mut bytes = tile.repeat(count.div_ceil(251));
+        bytes.truncate(count * pixel);
+        let desc =
+            D3D11_TEXTURE2D_DESC { BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..texture_desc(size, format) };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bytes.as_ptr().cast(),
+            SysMemPitch: size.0 * pixel as u32,
+            SysMemSlicePitch: 0,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture)).unwrap() };
+        texture.unwrap()
+    }
+
+    fn wait(device: &ID3D11Device) {
+        let context = unsafe { device.GetImmediateContext().unwrap() };
+        let mut event = None;
+        let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+        unsafe {
+            device.CreateQuery(&desc, Some(&mut event)).unwrap();
+            context.End(event.as_ref().unwrap());
+        }
+        let event = event.unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            // the Result wrapper drops S_FALSE (not ready), so read the status directly
+            let status =
+                unsafe { (context.vtable().GetData)(context.as_raw(), event.as_raw(), std::ptr::null_mut(), 0, 0) };
+            status.ok().unwrap();
+            if status == windows::Win32::Foundation::S_OK {
+                return;
+            }
+            assert!(start.elapsed().as_secs() < 60, "WARP did not finish");
+            std::thread::yield_now();
+        }
+    }
+
+    fn read_pixels(device: &ID3D11Device, texture: &ID3D11Texture2D) -> Vec<u8> {
+        let mut desc = description(texture);
+        let row = desc.Width as usize * if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
+            let staging = staging.unwrap();
+            let context = device.GetImmediateContext().unwrap();
+            context.CopyResource(&staging, texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            let pitch = mapped.RowPitch as usize;
+            let data = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * desc.Height as usize);
+            let mut bytes = Vec::with_capacity(row * desc.Height as usize);
+            for line in data.chunks_exact(pitch) {
+                bytes.extend_from_slice(&line[..row]);
+            }
+            context.Unmap(&staging, 0);
+            bytes
+        }
+    }
+
+    // one scratch row per source row, so every frame draws in a single pass as before bands
+    fn hold_every_row(scaler: &mut Scaler, capacity: (u32, u32)) {
+        let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let device = &scaler.program.device;
+        let texture = texture(device, capacity, fp).unwrap();
+        let input = scaler.program.input_view(&texture).unwrap();
+        let target = view(device, &texture, fp).unwrap();
+        scaler.middle = Some(Scratch { input, target, vertical: DrawConstants::new(device).ok() });
+        scaler.capacity = capacity;
+        scaler.middle_rows = capacity.1 as u16;
+    }
+
+    #[test]
+    fn bands_match_one_full_height_pass_in_a_fraction_of_the_scratch() {
+        use std::io::Write;
+        use std::time::Instant;
+
+        let device = warp_device();
+        let (fp, bgra) = (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM);
+        let full = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let letterbox = RECT { left: 240, top: 60, right: 1680, bottom: 1020 };
+        let zoom = RECT { left: -300, top: -700, right: 2220, bottom: 2900 };
+        let pan = RECT { top: -1500, bottom: 2100, ..zoom };
+        let every = [Filter::Bilinear, Filter::Area, Filter::Bicubic, Filter::Lanczos];
+        let shrinking = &every[1..];
+        // source, formats, filters and destinations, all two-pass resizes into a 1920x1080 target
+        type Case<'a> = ((u32, u32), DXGI_FORMAT, DXGI_FORMAT, &'a [Filter], &'a [RECT]);
+        let cases: [Case<'_>; 5] = [
+            ((2560, 1440), fp, fp, shrinking, &[full, letterbox]),
+            ((2560, 1440), bgra, bgra, shrinking, &[full]),
+            ((1280, 720), bgra, fp, &every, &[full]),
+            ((2560, 1440), bgra, fp, &every, &[zoom, pan]),
+            ((1920, 1080), fp, fp, &every, &[RECT { left: -200, top: -100, right: 2120, bottom: 1180 }]),
+        ];
+        for (size, from, to, filters, dests) in cases {
+            let source = patterned(&device, size, from);
+            for &filter in filters {
+                let mut bands = Scaler::new(&device, filter, (1920, 1080), to).unwrap();
+                let mut single = Scaler::new(&device, filter, (1920, 1080), to).unwrap();
+                for &dest in dests {
+                    let width = (dest.right - dest.left).min(1920) as u32;
+                    hold_every_row(&mut single, (width, size.1));
+                    let expected = single.apply(&source, size, dest).unwrap();
+                    let output = bands.apply(&source, size, dest).unwrap();
+                    assert!(u32::from(bands.middle_rows) * 2 < size.1, "{filter:?} {dest:?} kept every row");
+                    assert!(
+                        read_pixels(&device, &output) == read_pixels(&device, &expected),
+                        "{filter:?} {size:?} {dest:?}"
+                    );
+                }
+                if size == (1920, 1080) {
+                    // a frame drawn from the output itself has to read every row before it clears
+                    let dest = dests[0];
+                    let output = bands.apply(&bands.output.as_ref().unwrap().0.clone(), size, dest).unwrap();
+                    let expected = single.apply(&single.output.as_ref().unwrap().0.clone(), size, dest).unwrap();
+                    assert_eq!(u32::from(bands.middle_rows), size.1);
+                    assert!(read_pixels(&device, &output) == read_pixels(&device, &expected), "{filter:?} fed back");
+                }
+            }
+        }
+
+        // clip's 1440p scRGB capture into a 1080p recording
+        let size = (2560, 1440);
+        let source = patterned(&device, size, fp);
+        let mut paths = [true, false].map(|every_row| {
+            let mut scaler = Scaler::new(&device, Filter::Area, (1920, 1080), fp).unwrap();
+            if every_row {
+                hold_every_row(&mut scaler, (1920, 1440));
+            }
+            scaler.apply(&source, size, full).unwrap();
+            wait(&device);
+            scaler
+        });
+        let mut samples = [[[0u128; 2]; 2]; 7];
+        for (i, pair) in samples.iter_mut().enumerate() {
+            for path in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                for _ in 0..4 {
+                    paths[path].apply(&source, size, full).unwrap();
+                }
+                let submit = start.elapsed();
+                wait(&device);
+                pair[path] = [submit.as_micros(), start.elapsed().as_micros()];
+            }
+        }
+        let medians = |path: usize| {
+            [0, 1].map(|metric| {
+                let mut values = samples.map(|pair| pair[path][metric]);
+                values.sort_unstable();
+                values[values.len() / 2]
+            })
+        };
+        let kib = |scaler: &Scaler| texels((scaler.capacity.0, u32::from(scaler.middle_rows))) * 8 / 1024;
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "WARP Area scRGB 1440p to 1080p median of 7 x 4 frames [submit, complete] us: every row {:?} \
+             with {} KiB scratch, bands {:?} with {} KiB",
+            medians(0),
+            kib(&paths[0]),
+            medians(1),
+            kib(&paths[1]),
+        );
     }
 
     #[test]
