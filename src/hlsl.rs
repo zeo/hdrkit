@@ -172,7 +172,7 @@ float4 resample(float4 position : SV_Position) : SV_Target {
             float4 b = averagePair(bl, br);
             return averagePair(f16tof32(f32tof16(a)), f16tof32(f32tof16(b)));
         }
-        // Area covers 1.5 texels. Bilinear uses the fractional position
+        // Area uses the two overlap lengths. Bilinear uses the fractional position
         // on each axis. Keep the zero-weight neighbor at exact centers:
         // 0 * infinity must still propagate a NaN on scRGB.
         float2 first = 1 - frac(edge);

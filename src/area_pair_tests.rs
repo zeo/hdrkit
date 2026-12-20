@@ -1,4 +1,4 @@
-// Compare the existing two-tap shader against the public Area path on WARP.
+// Compare the public single-pass Area path against the separable shader on WARP.
 // The extra (unread) source mip keeps the reference on the separable path.
 #[test]
 fn dyadic_area_pairs_match_the_separable_filter() {
@@ -20,12 +20,6 @@ fn dyadic_area_pairs_match_the_separable_filter() {
             reference
         }
     };
-    let direct = |scaler: &mut Scaler, src: &ID3D11Texture2D, content: (u32, u32), dest: RECT| {
-        let extent = scaler_extent(dest).unwrap();
-        let steps = (content.0 as f32 / extent.0 as f32, content.1 as f32 / extent.1 as f32);
-        assert!(scaler.blit_single(src, &description(src), content, dest, extent, Some(steps)).unwrap());
-        scaler.output.as_ref().unwrap().0.clone()
-    };
     // Exercise padded captures, panning, independent ratios and all output formats.
     for (from, to) in [(bgra, bgra), (rgba, bgra), (bgra, rgba), (rgba, fp)] {
         let source = patterned(&device, (67, 45), from);
@@ -36,7 +30,7 @@ fn dyadic_area_pairs_match_the_separable_filter() {
                 let mut baseline = Scaler::new(&device, Filter::Area, (50, 37), to).unwrap();
                 let mut candidate = Scaler::new(&device, Filter::Area, (50, 37), to).unwrap();
                 let before = baseline.apply(&reference, content, dst).unwrap();
-                let after = direct(&mut candidate, &source, content, dst);
+                let after = candidate.apply(&source, content, dst).unwrap();
                 assert!(baseline.release_scratch());
                 assert!(!candidate.release_scratch());
                 assert!(read_pixels(&device, &before) == read_pixels(&device, &after), "{content:?} {dst:?}");
@@ -54,7 +48,7 @@ fn dyadic_area_pairs_match_the_separable_filter() {
     let mut baseline = Scaler::new(&device, Filter::Area, output, bgra).unwrap();
     let mut candidate = Scaler::new(&device, Filter::Area, output, bgra).unwrap();
     let before = baseline.apply(&reference, content, dst).unwrap();
-    let after = direct(&mut candidate, &source, content, dst);
+    let after = candidate.apply(&source, content, dst).unwrap();
     assert!(read_pixels(&device, &before) == read_pixels(&device, &after));
     let mut samples = [[0u128; 2]; 7];
     for (i, pair) in samples.iter_mut().enumerate() {
@@ -64,7 +58,7 @@ fn dyadic_area_pairs_match_the_separable_filter() {
                 if path == 0 {
                     baseline.apply(&reference, content, dst).unwrap();
                 } else {
-                    direct(&mut candidate, &source, content, dst);
+                    candidate.apply(&source, content, dst).unwrap();
                 }
             }
             wait(&device);

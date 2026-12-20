@@ -316,7 +316,21 @@ impl Filter {
             return Some((1.5, 1.5));
         }
         if self != Self::Bilinear {
-            return None;
+            // Exactly two positive Area overlaps on each axis. These dyadic steps
+            // have exact texel edges through 16K. Keep nonfinite scRGB inputs
+            // on the general filter: a skipped zero-weight tap can carry NaN.
+            if !matches!(from, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM) {
+                return None;
+            }
+            let step = |input: u32, output: u32| {
+                let extra = input - output;
+                if 4 * extra == output {
+                    Some(1.25)
+                } else {
+                    (8 * extra == output).then_some(1.125)
+                }
+            };
+            return step(source.0, dest.0).zip(step(source.1, dest.1));
         }
         if fits(4, 3) {
             return Some((4.0 / 3.0, 4.0 / 3.0));
@@ -1698,6 +1712,9 @@ mod tests {
         assert_eq!(Filter::Bilinear.box_scale((12, 12), (4, 4), rgba, rgba), None);
         assert_eq!(Filter::Bilinear.box_scale((10, 12), (4, 4), rgba, fp), None);
         assert_eq!(Filter::Area.box_scale((1366, 768), (1280, 720), rgba, rgba), None);
+        assert_eq!(Filter::Area.box_scale((2560, 1440), (1920, 1080), rgba, rgba), None);
+        assert_eq!(Filter::Area.box_scale((1600, 810), (1280, 720), rgba, fp), Some((1.25, 1.125)));
+        assert_eq!(Filter::Area.box_scale((1600, 810), (1280, 720), fp, fp), None);
     }
 
     #[test]
