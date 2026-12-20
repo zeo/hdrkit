@@ -82,6 +82,7 @@ fn dyadic_area_pairs_match_the_separable_filter() {
 }
 
 #[test]
+#[ignore = "opt-in benchmark for an unshipped standalone shader"]
 fn measure_three_to_one_area_without_changing_the_shipping_shader() {
     use std::io::Write;
     use std::time::Instant;
@@ -177,6 +178,83 @@ float4 area3(float4 position : SV_Position) : SV_Target {
         let _ = writeln!(
             std::io::stdout().lock(),
             "WARP Area isolated {size:?} -> {output:?} [shipping, candidate] us for two frames: {medians:?}; {wins}/7"
+        );
+    }
+}
+
+#[test]
+fn measure_integer_area_weights_on_the_existing_separable_path() {
+    use std::io::Write;
+    use std::time::Instant;
+
+    let old = "    float total = 0;\n    [loop] for";
+    let new = r#"    [branch] if (FILTER == 1 && areaTaps == k) {
+        // At an aligned integer step every covered texel has unit weight.
+        [loop] for (int i = first; i < stop; i++)
+            sum += frame.Load(int3(across + int2(axis) * clamp(i, 0, last), 0));
+        return sum / areaTaps;
+    }
+    float total = 0;
+    [loop] for"#;
+    assert_eq!(RESAMPLE.matches(old).count(), 1);
+    let source = RESAMPLE.replace(old, new);
+    let defines = [D3D_SHADER_MACRO { Name: s!("FILTER"), Definition: s!("1") }, D3D_SHADER_MACRO::default()];
+    let blob = unsafe { compile(&source, s!("resample"), s!("ps_5_0"), &defines).unwrap() };
+    let device = warp_device();
+    let mut shader = None;
+    unsafe { device.CreatePixelShader(bytes(&blob), None, Some(&mut shader)).unwrap() };
+    let shader = shader.unwrap();
+    let bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
+    let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let fp = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let scalers = |output, format| {
+        let baseline = Scaler::new(&device, Filter::Area, output, format).unwrap();
+        let mut candidate = Scaler::new(&device, Filter::Area, output, format).unwrap();
+        candidate.program.pixels[0] = shader.clone();
+        [baseline, candidate]
+    };
+    for (from, to) in [(bgra, bgra), (rgba, fp), (fp, fp), (fp, bgra)] {
+        let input = patterned(&device, (63, 47), from);
+        for (dw, dh) in [(20, 15), (12, 9), (30, 15), (45, 30), (48, 40)] {
+            let mut paths = scalers((51, 42), to);
+            for (x, y) in [(0, 0), (3, 5), (-9, -3)] {
+                let dst = RECT { left: x, top: y, right: x + dw, bottom: y + dh };
+                let [a, b] = paths.each_mut().map(|s| read_pixels(&device, &s.apply(&input, (60, 45), dst).unwrap()));
+                assert!(a == b, "{dst:?} from {from:?} to {to:?}");
+            }
+        }
+    }
+    for (content, output) in [
+        ((3840, 2160), (1280, 720)),
+        ((1920, 1080), (384, 216)),
+        ((1920, 1080), (960, 540)),
+        ((1280, 720), (960, 540)),
+    ] {
+        let dst = RECT { left: 0, top: 0, right: output.0 as i32, bottom: output.1 as i32 };
+        let input = patterned(&device, content, bgra);
+        let mut paths = scalers(output, bgra);
+        let [a, b] = paths.each_mut().map(|s| read_pixels(&device, &s.apply(&input, content, dst).unwrap()));
+        assert!(a == b, "{content:?} -> {output:?}");
+        let mut samples = [[0u128; 2]; 9];
+        for (i, pair) in samples.iter_mut().enumerate() {
+            for path in [i % 2, 1 - i % 2] {
+                let start = Instant::now();
+                for _ in 0..2 {
+                    paths[path].apply(&input, content, dst).unwrap();
+                }
+                wait(&device);
+                pair[path] = start.elapsed().as_micros();
+            }
+        }
+        let medians = [0, 1].map(|path| {
+            let mut times = samples.map(|pair| pair[path]);
+            times.sort_unstable();
+            times[times.len() / 2]
+        });
+        let wins = samples.iter().filter(|p| p[1] < p[0]).count();
+        let _ = writeln!(
+            std::io::stdout().lock(),
+            "WARP integer Area {content:?} -> {output:?}: two frames [shipping, unit weights] us: {medians:?}; {wins}/9"
         );
     }
 }
