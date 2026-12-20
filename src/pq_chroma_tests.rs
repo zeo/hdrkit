@@ -87,7 +87,42 @@ fn plane_bytes(device: &ID3D11Device, image: &ID3D11Texture2D) -> Vec<u8> {
     }
 }
 
+fn gray_codes(device: &ID3D11Device) -> ID3D11Texture2D {
+    // Two-by-two tiles keep each chroma sample neutral and enumerate every
+    // half-float bit pattern, including signed zeros and non-finite fallbacks.
+    let size = (512, 512);
+    let mut halves = Vec::with_capacity(512 * 512 * 8);
+    for y in 0..512u16 {
+        for x in 0..512u16 {
+            let value = (y / 2) * 256 + x / 2;
+            for k in [value, value, value, 0x3c00] {
+                halves.extend_from_slice(&k.to_le_bytes());
+            }
+        }
+    }
+    upload(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, &halves)
+}
+
 #[test]
+fn finite_gray_samples_encode_neutral_p010_chroma() {
+    let device = warp_device();
+    let size = (512, 512);
+    let input = gray_codes(&device);
+    let mut pq = Pq::new(&device, size, 1).unwrap();
+    let dst = RECT { left: 0, top: 0, right: 512, bottom: 512 };
+    for white in [None, Some(80.0), Some(203.0), Some(1000.0)] {
+        let bytes = plane_bytes(&device, &pq.convert(&input, size, dst, white).unwrap());
+        for (i, uv) in bytes[512 * 512 * 2..].chunks_exact(4).enumerate() {
+            if i & 0x7c00 != 0x7c00 {
+                // Both 10-bit chroma codes are 512, stored in the upper ten bits.
+                assert_eq!(uv, [0, 128, 0, 128], "half {i:04x} white {white:?}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "opt-in timing for an unshipped neutral-color shortcut"]
 fn compare_neutral_chroma_on_grayscale_desktop_and_color_controls() {
     let old = "    float3 c = pq(uv - float2(shift, 0));";
     let new = r#"    float2 at = uv - float2(shift, 0);
@@ -118,19 +153,8 @@ fn compare_neutral_chroma_on_grayscale_desktop_and_color_controls() {
         plane_bytes(&device, &output)
     };
     let rect = |(w, h): (u32, u32)| RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
-    // Two-by-two tiles keep each chroma sample neutral and enumerate every
-    // half-float bit pattern, including signed zeros and non-finite fallbacks.
     let size = (512, 512);
-    let mut halves = Vec::with_capacity(512 * 512 * 8);
-    for y in 0..512u16 {
-        for x in 0..512u16 {
-            let value = (y / 2) * 256 + x / 2;
-            for k in [value, value, value, 0x3c00] {
-                halves.extend_from_slice(&k.to_le_bytes());
-            }
-        }
-    }
-    let input = upload(&device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, &halves);
+    let input = gray_codes(&device);
     let mut pair = new_pair(size);
     for white in [None, Some(80.0), Some(203.0), Some(1000.0)] {
         let [a, b] = pair.each_mut().map(|p| render(p, &input, size, rect(size), white));
