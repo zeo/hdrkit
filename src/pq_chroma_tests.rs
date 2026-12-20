@@ -112,7 +112,7 @@ fn finite_gray_samples_encode_neutral_p010_chroma() {
     let dst = RECT { left: 0, top: 0, right: 512, bottom: 512 };
     for white in [None, Some(80.0), Some(203.0), Some(1000.0)] {
         let bytes = plane_bytes(&device, &pq.convert(&input, size, dst, white).unwrap());
-        for (i, uv) in bytes[512 * 512 * 2..].chunks_exact(4).enumerate() {
+        for (i, &uv) in bytes[512 * 512 * 2..].as_chunks::<4>().0.iter().enumerate() {
             if i & 0x7c00 != 0x7c00 {
                 // Both 10-bit chroma codes are 512, stored in the upper ten bits.
                 assert_eq!(uv, [0, 128, 0, 128], "half {i:04x} white {white:?}");
