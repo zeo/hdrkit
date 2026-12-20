@@ -234,3 +234,7 @@ pub(crate) const PROGRAMS: [(&str, &[&str], Option<f32>); 6] = [
     (RESAMPLE, &["resample\0"], Some(2.0)),
     (RESAMPLE, &["resample\0"], Some(3.0)),
 ];
+
+#[cfg(test)]
+#[path = "pq_chroma_tests.rs"]
+mod pq_chroma_tests;
