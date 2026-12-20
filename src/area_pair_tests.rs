@@ -86,25 +86,28 @@ fn measure_three_to_one_area_without_changing_the_shipping_shader() {
     use std::io::Write;
     use std::time::Instant;
 
-    // Compile the branch only for this candidate shader; all public programs
-    // and their build-time bytecode stay unchanged in this comparison.
-    let marker = "float4 tl = frame.Load(p);";
-    assert_eq!(RESAMPLE.matches(marker).count(), 1);
-    let branch = r#"
-        [branch] if (FILTER == 1 && scale.x == 3 && scale.y == 3) {
-            precise float4 vertical = 0;
-            [unroll] for (int row = 0; row < 3; row++) {
-                precise float4 horizontal = 0;
-                [unroll] for (int col = 0; col < 3; col++)
-                    horizontal += frame.Load(p + int3(col, row, 0));
-                vertical += f16tof32(f32tof16(horizontal / scale.x));
-            }
-            return vertical / scale.y;
-        }
-        float4 tl = frame.Load(p);"#;
-    let candidate_source = RESAMPLE.replace(marker, branch);
-    let defines = [D3D_SHADER_MACRO { Name: s!("FILTER"), Definition: s!("1") }, D3D_SHADER_MACRO::default()];
-    let blob = unsafe { compile(&candidate_source, s!("resample"), s!("ps_5_0"), &defines).unwrap() };
+    // Unused by all normal draws; load this small standalone pixel shader
+    // only in the candidate's 3:1 case. The general program stays identical.
+    let candidate_source = r#"
+Texture2D<float4> frame : register(t0);
+cbuffer Box : register(b0) {
+    float2 offset;
+    float2 scale;
+};
+
+float4 area3(float4 position : SV_Position) : SV_Target {
+    int3 p = int3((position.xy - offset) * scale, 0);
+    precise float4 vertical = 0;
+    [unroll] for (int row = 0; row < 3; row++) {
+        precise float4 horizontal = 0;
+        [unroll] for (int col = 0; col < 3; col++)
+            horizontal += frame.Load(p + int3(col, row, 0));
+        vertical += f16tof32(f32tof16(horizontal / scale.x));
+    }
+    return vertical / scale.y;
+}
+"#;
+    let blob = unsafe { compile(candidate_source, s!("area3"), s!("ps_5_0"), &[D3D_SHADER_MACRO::default()]).unwrap() };
     let device = warp_device();
     let mut shader = None;
     unsafe { device.CreatePixelShader(bytes(&blob), None, Some(&mut shader)).unwrap() };
@@ -145,7 +148,7 @@ fn measure_three_to_one_area_without_changing_the_shipping_shader() {
         let dst = RECT { left: 0, top: 0, right: output.0 as i32, bottom: output.1 as i32 };
         let mut scalers = [false, true].map(|is_candidate| {
             let mut scaler = Scaler::new(&device, Filter::Area, output, bgra).unwrap();
-            if is_candidate {
+            if is_candidate && force {
                 scaler.program.pixels[0] = shader.clone();
             }
             draw(&mut scaler, &input, size, dst, is_candidate && force);
@@ -173,7 +176,7 @@ fn measure_three_to_one_area_without_changing_the_shipping_shader() {
         let wins = samples.iter().filter(|pair| pair[1] < pair[0]).count();
         let _ = writeln!(
             std::io::stdout().lock(),
-            "WARP Area branch {size:?} -> {output:?} [shipping, candidate] us for two frames: {medians:?}; {wins}/7"
+            "WARP Area isolated {size:?} -> {output:?} [shipping, candidate] us for two frames: {medians:?}; {wins}/7"
         );
     }
 }
