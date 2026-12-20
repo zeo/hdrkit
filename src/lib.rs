@@ -1951,6 +1951,8 @@ mod tests {
         assert!(!middle_oversized((640, 360), size));
     }
 
+    include!("area_pair_tests.rs");
+
     fn patterned(device: &ID3D11Device, size: (u32, u32), format: DXGI_FORMAT) -> ID3D11Texture2D {
         // a prime period shifts each row against the one above it
         let pixel = if format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
